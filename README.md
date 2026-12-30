@@ -81,11 +81,13 @@ with a real BE63/BE23 mesh in AP mode:
   enforce it; let your real gateway do blocking.
 - **Locate** can't work: Decos refuse the LED endpoint for the web login
   (app-only).
-- **Firmware**: the AP reports the Deco's real version (`1.1.2 Build … Rel.
-  22942` → `1.1.2.22942`). The "Update Available" badge is unavoidable — the
-  controller flags any version that isn't exactly its own catalog's — and
-  UniFi's Update button is acknowledged but never touches the Deco. Disable
-  device auto-updates for the site, or the controller retries nightly.
+- **Firmware**: the AP reports the emulated model's firmware version, never
+  the Deco's. The controller derives radio capabilities from that string —
+  an experiment reporting the Deco's real version made it reprovision the
+  APs as legacy 802.11n and drop their WLANs. The "Update Available" badge
+  is cosmetic: UniFi's Update button is acknowledged but never touches the
+  Deco. Disable device auto-updates for the site, or the controller retries
+  nightly.
 - **Config pushes** (SSIDs, radio settings, firmware) are acknowledged and
   **never applied to the Decos**.
 - A departed client stays listed for ~5 minutes: the Deco API has no

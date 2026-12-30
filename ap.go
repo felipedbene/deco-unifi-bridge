@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +31,6 @@ type node struct {
 	MAC     string   `json:"mac"`
 	Name    string   `json:"name"`
 	IP      string   `json:"ip"`
-	Version string   `json:"version"`
 	Online  bool     `json:"online"`
 	Clients []client `json:"clients"`
 }
@@ -129,30 +127,6 @@ func derivedMAC(decoMAC, salt string) string {
 	return net.HardwareAddr{0x02, 0xdc, h[0], h[1], h[2], h[3]}.String()
 }
 
-var (
-	decoRelease = regexp.MustCompile(`Rel\.?\s*(\d+)`)
-	decoBase    = regexp.MustCompile(`^\d+(\.\d+)*`)
-)
-
-// decoVersion reshapes a Deco firmware string ("1.1.2 Build 20260716 Rel.
-// 22942") into UniFi's x.y.z.build form ("1.1.2.22942"), so UniFi shows the
-// firmware the Deco really runs and logs when it changes. Anything that
-// doesn't start with a dotted number gives "", meaning keep the profile's.
-// The "Update Available" badge stays on either way: the controller flags any
-// version that isn't exactly its U7 Pro catalog's, no matter how it compares
-// (tested with higher-numbered and 9-prefixed forms). The real version wins
-// over the badge here; the badge and UniFi's Update button must be ignored.
-func decoVersion(v string) string {
-	base := decoBase.FindString(strings.TrimSpace(v))
-	if base == "" {
-		return ""
-	}
-	if m := decoRelease.FindStringSubmatch(v); m != nil {
-		return base + "." + m[1]
-	}
-	return base
-}
-
 // derivedIP gives each emulated AP an address of its own, from a range reserved
 // for benchmarks (198.18.0.0/15). Reporting the Deco's address raises an "IP
 // Address Conflict" in UniFi, which also lists the Deco as a wired client.
@@ -238,9 +212,11 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	m["ip"] = derivedIP(a.decoMAC)
-	if v := decoVersion(a.node.Version); v != "" {
-		m["version"] = v // the Deco's real firmware, not the U7 Pro profile's
-	}
+	// The version stays the U7 Pro profile's. Reporting the Deco's real
+	// firmware here looked nice but broke provisioning: the controller
+	// derives radio capabilities from the version string, reprovisioned the
+	// AP as legacy 802.11n without 6 GHz, and dropped its WLANs entirely
+	// ("this AP is not broadcasting client-facing WiFi").
 	if !st.Adopted {
 		return
 	}
