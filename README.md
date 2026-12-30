@@ -117,6 +117,22 @@ if it dies, and starts it at boot via `default.target`. For a locally built imag
 `Image=localhost/deco-bridge:prod` and add `Pull=never` — with a name Podman doesn't
 find locally, quadlet tries to pull it and the service fails.
 
+## Verifying against the controller
+
+The bridge itself never needs a controller login — it only speaks the inform
+protocol. For scripted verification (does UniFi see what the Decos see?),
+create an API key under **Settings → Control Plane → Integrations** and query
+the proxied Network API with it:
+
+```sh
+curl -sk -H "X-API-KEY: $KEY"   https://<controller>/proxy/network/api/s/default/stat/device   # APs as UniFi sees them
+curl -sk -H "X-API-KEY: $KEY"   https://<controller>/proxy/network/api/s/default/stat/sta      # clients with ap_mac/essid
+```
+
+Comparing `stat/sta` against `data/deco.json` catches placement drift in one
+loop. Treat the key like a password: it grants whatever its role grants, so
+scope it read-only if your controller version allows and delete it when done.
+
 ## Development
 
 ```sh
