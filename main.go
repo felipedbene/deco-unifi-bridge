@@ -1,0 +1,125 @@
+// Command bridge shows each Deco in a UniFi controller as an access point.
+//
+// It reads the JSON that poller.py writes and speaks the UniFi inform protocol
+// for one emulated AP per Deco. Read-only by default: whatever UniFi pushes is
+// logged and acknowledged, and nothing reaches a Deco. WRITE_OPS (block,
+// locate, reboot) queues exactly those actions for the poller to apply.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	emu "oddparts.dev/unifi-emu"
+)
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dataDir := env("DATA_DIR", "/data")
+	stateFile := env("STATE_FILE", filepath.Join(dataDir, "deco.json"))
+	raw := os.Getenv("INFORM_URL")
+	if raw == "" {
+		log.Fatal("INFORM_URL is required, e.g. http://<controller IP>:8080/inform")
+	}
+	// The controller rejects informs that name it by hostname.
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	informURL, err := emu.ResolveInformURL(rctx, raw)
+	cancel()
+	if err != nil {
+		log.Fatal(err)
+	}
+	pollSeconds, _ := strconv.Atoi(env("POLL_SECONDS", "15"))
+	ops := parseWriteOps(os.Getenv("WRITE_OPS"))
+	b := &bridge{
+		dataDir: dataDir, informURL: informURL, model: env("AP_MODEL", "U7PRO"),
+		only:   strings.ToLower(os.Getenv("ONLY_DECO")),
+		maxAge: max(2*time.Minute, 4*time.Duration(pollSeconds)*time.Second),
+		aps:    map[string]*ap{},
+		w:      &writes{dir: dataDir, ops: ops, locate: map[string]bool{}},
+	}
+
+	if cmd := env("POLLER", "python /app/poller.py"); cmd != "none" {
+		go supervise(ctx, strings.Fields(cmd))
+	}
+	if model := env("GATEWAY", "off"); !strings.EqualFold(model, "off") {
+		if strings.EqualFold(model, "on") {
+			model = "UXG"
+		}
+		g, err := newGateway(dataDir, informURL, strings.ToUpper(model))
+		if err != nil {
+			log.Fatal(err)
+		}
+		go g.run(ctx)
+	}
+	if len(ops) == 0 {
+		log.Printf("read-only bridge to %s, posing as %s", informURL, b.model)
+	} else {
+		var names []string
+		for o := range ops {
+			names = append(names, o)
+		}
+		slices.Sort(names)
+		log.Printf("bridge to %s, posing as %s; writes enabled: %s", informURL, b.model, strings.Join(names, ", "))
+	}
+
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		b.refresh(ctx, readState(stateFile), time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func readState(path string) *meshState {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var st meshState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		log.Printf("bad state file: %v", err)
+		return nil
+	}
+	return &st
+}
+
+// supervise keeps the poller running until ctx ends.
+func supervise(ctx context.Context, argv []string) {
+	for ctx.Err() == nil {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("poller exited (%v), restarting in 10s", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+		}
+	}
+}

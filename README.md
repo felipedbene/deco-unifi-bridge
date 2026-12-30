@@ -1,0 +1,111 @@
+# deco-unifi-bridge
+
+[![publish](https://github.com/felipedbene/deco-unifi-bridge/actions/workflows/publish.yml/badge.svg)](https://github.com/felipedbene/deco-unifi-bridge/actions/workflows/publish.yml)
+![license](https://img.shields.io/badge/license-MIT-green)
+![go](https://img.shields.io/badge/Go-1.27-00ADD8)
+![python](https://img.shields.io/badge/Python-3.14-3776AB)
+
+Show a TP-Link Deco mesh inside the UniFi Network application, as emulated
+access points with their real wireless clients.
+
+![Decos as adopted UniFi APs](docs/devices.png)
+
+| Clients per Deco | Topology |
+|---|---|
+| ![Wireless clients on their Decos](docs/clients.png) | ![Decos in the UniFi topology](docs/topology.png) |
+
+UniFi only manages Ubiquiti hardware, so a Deco mesh behind a UniFi gateway
+shows up as a pile of anonymous wired clients. This bridge polls the Decos'
+local web API (read-only by default), and speaks the UniFi inform protocol so
+each Deco appears as an adopted U7 Pro: per-AP client lists, SSIDs, bands,
+channels, roaming events, and the Deco's real firmware version.
+
+## How it works
+
+```
+Decos (local web API) ──poller.py──▶ data/deco.json ──bridge (Go)──▶ UniFi inform (:8080)
+```
+
+- `poller.py` logs into the main Deco (`admin` + owner password), reads the
+  node, client and Wi-Fi lists every `POLL_SECONDS`, and writes one JSON
+  snapshot. Every request uses `operation: read` unless `WRITE_OPS` says
+  otherwise. Passwords and session tokens are never written anywhere.
+- The Go bridge (built on [`oddparts.dev/unifi-emu`](https://oddparts.dev))
+  emulates one AP per Deco with a derived, locally administered MAC
+  (`02:dc:…`) and a derived IP in `198.18.0.0/15` — using the Deco's real
+  MAC/IP would collide with its wired client entry and raise false
+  "IP Address Conflict" alerts.
+- UniFi drops SSIDs it doesn't know: create Wi-Fi networks with **exactly the
+  Decos' SSID names**, targeted at an AP group that holds only the emulated
+  APs, so no real Ubiquiti AP broadcasts them.
+
+## Quick start
+
+```sh
+cp env.example .env           # fill in DECO_HOST and DECO_PASSWORD
+docker compose up --build     # or: docker run --env-file .env -v "$PWD/data:/data" ghcr.io/felipedbene/deco-unifi-bridge
+```
+
+Then adopt the `02:dc:…` U7 Pros in UniFi, create the AP group and the
+matching Wi-Fi networks. Run `python poller.py --check` first for a go/no-go
+report against your mesh. For a containerized lab controller, opt into the
+lab network overlay: `docker compose -f compose.yaml -f compose.lab.yaml up`.
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DECO_HOST` | — | IP of the main Deco |
+| `DECO_PASSWORD` | — | TP-Link owner password (login is `admin`) |
+| `INFORM_URL` | — | UniFi inform URL, e.g. `http://controller:8080/inform` (resolved to an IP; controllers reject hostnames) |
+| `ONLY_DECO` | all | bridge a single Deco, by MAC |
+| `WRITE_OPS` | empty | UniFi actions to really apply: `block`, `locate`, `reboot` |
+| `POLL_SECONDS` | `15` | Deco poll interval |
+| `AP_MODEL` | `U7PRO` | emulated AP model |
+| `GATEWAY` | `off` | emulate a gateway too (`on` = UXG); keep off on any site with a real one |
+| `DATA_DIR` / `STATE_FILE` | `/data` / `deco.json` | state location |
+| `POLLER` | `python /app/poller.py` | poller command; `none` to feed `deco.json` yourself |
+
+## What works, what can't
+
+Verified against UniFi Network 11.1.65 and 10.6.111 (UniFi OS Server 6.0.27),
+with a real BE63/BE23 mesh in AP mode:
+
+- **Clients** land on the right AP with SSID, band and channel; roaming between
+  Decos shows as native `CLIENT_ROAMED` events within ~30 s. The Decos report
+  no per-client signal or link rate, so those stay empty — the bridge never
+  invents values UniFi would alert on.
+- **Reboot** (`WRITE_OPS=reboot`): UniFi's Restart button reboots the real
+  Deco. Don't restart the main Deco — it carries the poller's login session.
+- **Block** reaches the Deco's block list, but a Deco in AP mode doesn't
+  enforce it; let your real gateway do blocking.
+- **Locate** can't work: Decos refuse the LED endpoint for the web login
+  (app-only).
+- **Firmware**: the AP reports the Deco's real version (`1.1.2 Build … Rel.
+  22942` → `1.1.2.22942`). The "Update Available" badge is unavoidable — the
+  controller flags any version that isn't exactly its own catalog's — and
+  UniFi's Update button is acknowledged but never touches the Deco. Disable
+  device auto-updates for the site, or the controller retries nightly.
+- **Config pushes** (SSIDs, radio settings, firmware) are acknowledged and
+  **never applied to the Decos**.
+- A departed client stays listed for ~5 minutes: the Deco API has no
+  departure events. Bridge all Decos or none — with a partial mesh, clients
+  roaming to an unbridged Deco go stale.
+- One bridge per Deco account: a second login evicts the first session.
+
+## Development
+
+```sh
+go vet ./...
+uv run --with pytest --with tplink-deco-api==2.2.0 --python 3.14 -m pytest test_poller.py
+```
+
+`testdata/fake_deco.py` is a scripted mesh (it also asserts nothing but reads
+reach it unless writes are enabled); `lab/feed.py` feeds it to the bridge so a
+full lab needs no real Deco. Field-name references:
+[tplink-deco-api](https://pypi.org/project/tplink-deco-api/) and
+[unifi-openwrt](https://github.com/antoniocosta/unifi-openwrt) `docs/internals.md`.
+
+## License
+
+MIT

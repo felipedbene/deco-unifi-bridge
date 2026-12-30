@@ -1,0 +1,295 @@
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["tplink-deco-api==2.2.0"]
+# ///
+"""Read a Deco mesh and write what it reports to a JSON file.
+
+Read-only by default: every request uses operation "read". Setting WRITE_OPS
+(comma list of block, locate, reboot) additionally applies those UniFi-requested
+actions, which the bridge queues as files in DATA_DIR. Nothing else is written.
+
+    poller.py --check    log in once, print a go/no-go report, exit
+    poller.py            keep STATE_FILE up to date
+"""
+
+import json
+import os
+import sys
+import time
+from base64 import b64decode, b64encode
+
+BANDS = {"band2_4": "2g", "band5": "5g", "band5_1": "5g", "band5_2": "5g",
+         "band6": "6g", "band6_2": "6g"}
+READ = {"operation": "read"}
+
+
+def band(value):
+    """A Wi-Fi 7 MLO client reports combined links ("band5+band6"); use the highest."""
+    return max((BANDS[p] for p in str(value or "").split("+") if p in BANDS), default="")
+
+
+def mac(value):
+    return str(value or "").replace("-", ":").lower()
+
+
+def router_mac(value):
+    """The Deco's wire format for a MAC."""
+    return mac(value).replace(":", "-").upper()
+
+
+def text(value):
+    """Decode a base64 field, keeping the raw value if it isn't base64."""
+    try:
+        return b64decode(value or "", validate=True).decode()
+    except ValueError:
+        return str(value)
+
+
+def items(result, key):
+    value = result.get(key)
+    return [i for i in value if isinstance(i, dict)] if isinstance(value, list) else []
+
+
+def read_wlans(result):
+    """SSIDs and channels per band. Passwords are never copied out."""
+    out = []
+    channels = {}  # the radio's channel is set even when the network is off
+    for key, band in BANDS.items():
+        cfg = result.get(key)
+        if not isinstance(cfg, dict):
+            continue
+        host = cfg.get("host") or {}
+        if int(host.get("channel") or 0):
+            channels.setdefault(band, int(host["channel"]))
+        for kind in ("host", "guest"):
+            net = cfg.get(kind) or {}
+            if net.get("enable") and net.get("ssid"):
+                out.append({"band": band, "kind": kind, "ssid": text(net["ssid"]),
+                            "channel": int(host.get("channel") or 0),
+                            "width": str(host.get("channel_width") or "")})
+    iot = (result.get("iot") or {}).get("host") or {}
+    for flag, band in (("enable_2g", "2g"), ("enable_5g", "5g")):
+        if iot.get("enable") and iot.get(flag) and iot.get("ssid"):
+            out.append({"band": band, "kind": "iot", "ssid": text(iot["ssid"]),
+                        "channel": channels.get(band, 0), "width": ""})
+    return out
+
+
+def snapshot(deco):
+    raw_nodes = items(deco.request("admin/device", "device_list", READ), "device_list")
+    nodes = [{
+        "mac": mac(n.get("mac")),
+        "id": str(n.get("device_id") or ""),
+        "name": text(n.get("custom_nickname")) or str(n.get("nickname") or "deco"),
+        "ip": str(n.get("device_ip") or ""),
+        "model": str(n.get("device_model") or ""),
+        "version": str(n.get("software_ver") or ""),
+        "role": str(n.get("role") or ""),
+        "online": n.get("group_status") == "connected",
+        "clients": [],
+    } for n in raw_nodes if n.get("mac")]
+
+    # Ask each node for its own clients. If the firmware ignores the node and
+    # returns everyone every time, access_host decides; without either, the
+    # client stays unplaced rather than being guessed onto a Deco.
+    seen = {}
+    for node in nodes:
+        params = {"device_mac": node["mac"].replace(":", "-").upper()}
+        result = deco.request("admin/client", "client_list", {**READ, "params": params})
+        for c in items(result, "client_list"):
+            if c.get("online") and c.get("mac"):
+                seen.setdefault(mac(c["mac"]), (c, []))[1].append(node)
+
+    unplaced = []
+    for addr, (c, listed_by) in seen.items():
+        host = str(c.get("access_host") or "")
+        owner = next((n for n in nodes if host and (host == n["id"] or mac(host) == n["mac"])), None)
+        if owner is None and len(listed_by) == 1:
+            owner = listed_by[0]
+        client = {
+            "mac": addr,
+            "ip": str(c.get("ip") or ""),
+            "name": text(c.get("name")),
+            "band": band(c.get("connection_type")),
+            "wired": c.get("wire_type") == "wired",
+            "network": str(c.get("interface") or "main"),
+            "client_type": str(c.get("client_type") or ""),
+            "up_kBps": int(c.get("up_speed") or 0),
+            "down_kBps": int(c.get("down_speed") or 0),
+        }
+        (owner["clients"] if owner else unplaced).append(client)
+
+    return {"time": int(time.time()), "nodes": nodes, "unplaced": unplaced,
+            "wlans": read_wlans(deco.request("admin/wireless", "wlan", READ))}
+
+
+def report(state):
+    print(f"{len(state['nodes'])} Deco(s)")
+    for n in state["nodes"]:
+        wifi = sum(not c["wired"] for c in n["clients"])
+        print(f"  {n['name']}: {n['model']} fw {n['version']} at {n['ip']}, "
+              f"{'online' if n['online'] else 'OFFLINE'}, {wifi} wireless / "
+              f"{len(n['clients']) - wifi} wired")
+    print("SSIDs: " + (", ".join(f"{w['ssid']} ({w['band']}, ch {w['channel']})"
+                                 for w in state["wlans"]) or "none"))
+    placed = [c for n in state["nodes"] for c in n["clients"] if not c["wired"]]
+    no_band = sum(not c["band"] for c in placed)
+    problems = []
+    if not state["nodes"]:
+        problems.append("no Decos returned")
+    if not state["wlans"]:
+        problems.append("no SSIDs returned")
+    if not placed:
+        problems.append("no wireless client could be tied to a Deco")
+    if state["unplaced"]:
+        problems.append(f"{len(state['unplaced'])} client(s) not tied to any Deco")
+    if no_band:
+        problems.append(f"{no_band} wireless client(s) with an unknown band")
+    print("RESULT: " + ("GO" if not problems else "PROBLEMS: " + "; ".join(problems)))
+    return 1 if problems else 0
+
+
+WRITE_OPS = {"block", "locate", "reboot"}
+
+
+def error_code(exc):
+    return getattr(exc, "error_code", getattr(exc, "code", None))
+
+
+def retry_delay(interval, failures):
+    """Seconds to wait before the next poll.
+
+    The bridge marks every AP offline after 2 minutes without data, so the
+    first retries are quick. Later ones back off, to not hammer the login.
+    """
+    if failures == 0:
+        return interval
+    quick = (5, 10, 20)
+    if failures <= len(quick):
+        return quick[failures - 1]
+    return min(interval * 2 ** min(failures - len(quick), 5), 300)
+
+
+def try_writes(deco, data_dir, state, ops):
+    """Run each allowed op on its own, so a refused write never stops polling.
+
+    An op that fails is removed from ops until the poller restarts.
+    """
+    for op in sorted(ops) or [""]:
+        try:
+            apply_writes(deco, data_dir, state, {op} & ops, ops)
+        except Exception as exc:  # noqa: BLE001 - reads must go on
+            # Type and code only: messages could carry the session token.
+            print(f"write: {op} failed ({type(exc).__name__}, code {error_code(exc)}); "
+                  "turned off until restart", flush=True)
+            ops.discard(op)
+
+
+def apply_writes(deco, data_dir, state, ops, allowed=None):
+    """Apply the UniFi actions the bridge queued, where WRITE_OPS allows them.
+
+    Queued ops the allowlist forbids are dropped, not retried: the bridge only
+    queues allowed ops, so a forbidden one means the allowlist shrank since.
+    """
+    allowed = ops if allowed is None else allowed
+    reboots = [] if "reboot" in allowed - ops else os.listdir(data_dir)
+    for name in sorted(f for f in reboots if f.startswith("cmd-reboot-") and f.endswith(".json")):
+        full = os.path.join(data_dir, name)
+        try:
+            with open(full) as f:
+                target = mac(json.load(f).get("deco"))
+        except (OSError, ValueError):
+            target = ""
+        # Removed before sending: rebooting the main Deco cuts the connection,
+        # and a command still queued after that error would reboot it again.
+        os.remove(full)
+        if "reboot" in ops and target:
+            deco.request("admin/device", "system",
+                         {"operation": "reboot", "params": {"mac_list": [{"mac": router_mac(target)}]}})
+            print(f"write: rebooted {target}", flush=True)
+        else:
+            print(f"write: dropped {name} (not in WRITE_OPS)", flush=True)
+
+    try:
+        with open(os.path.join(data_dir, "intent.json")) as f:
+            intent = json.load(f)
+    except (OSError, ValueError):
+        return
+
+    if "block" in ops and isinstance(intent.get("blocked"), list):
+        want = {mac(m) for m in intent["blocked"] if m}
+        listed = deco.request("admin/client", "black_list", {"operation": "list"})
+        have = {mac(c.get("mac")) for c in items(listed, "client_list")}
+        known = {c["mac"]: c for n in state["nodes"] for c in n["clients"]}
+        for m in sorted(want - have):
+            c = known.get(m, {})
+            entry = {"mac": router_mac(m),
+                     "name": b64encode((c.get("name") or m).encode()).decode(),
+                     "client_type": c.get("client_type") or "other"}
+            deco.request("admin/client", "black_list",
+                         {"operation": "block", "params": {"client_list": [entry]}})
+            print(f"write: blocked {m}", flush=True)
+        for m in sorted(have - want):
+            deco.request("admin/client", "black_list",
+                         {"operation": "unblock", "params": {"client_list": [router_mac(m)]}})
+            print(f"write: unblocked {m}", flush=True)
+
+    if "locate" in ops and isinstance(intent.get("locate"), dict):
+        # The Deco LED is mesh-wide, so locate on any AP turns every LED off.
+        want_led = not any(intent["locate"].values())
+        led = deco.request("admin/device", "led", READ)
+        settings = led.get("settings") if isinstance(led.get("settings"), dict) else led
+        if isinstance(settings, dict) and "enable" in settings and bool(settings["enable"]) != want_led:
+            deco.request("admin/device", "led", {"operation": "write", "params": {"enable": want_led}})
+            print(f"write: mesh LEDs {'on' if want_led else 'off (locate)'}", flush=True)
+
+
+def write_state(path, state):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+def main():
+    from tplink_deco_api import DecoClient
+
+    def connect():
+        deco = DecoClient(os.environ["DECO_HOST"], "admin", os.environ["DECO_PASSWORD"])
+        deco.login()
+        return deco
+
+    if "--check" in sys.argv:
+        return report(snapshot(connect()))
+
+    path = (os.environ.get("STATE_FILE")
+            or os.path.join(os.environ.get("DATA_DIR", "/data"), "deco.json"))
+    interval = max(5, int(os.environ.get("POLL_SECONDS", "15")))
+    ops = {o.strip().lower() for o in os.environ.get("WRITE_OPS", "").split(",") if o.strip()}
+    for unknown in sorted(ops - WRITE_OPS):
+        print(f"WRITE_OPS: unknown op {unknown!r} ignored (known: {', '.join(sorted(WRITE_OPS))})",
+              flush=True)
+    ops &= WRITE_OPS
+    deco, failures = None, 0
+    while True:
+        stage = "login"
+        try:
+            deco = deco or connect()
+            stage = "read"
+            state = snapshot(deco)
+            write_state(path, state)
+            failures = 0
+            if ops:
+                try_writes(deco, os.path.dirname(path) or ".", state, ops)
+        except Exception as exc:  # noqa: BLE001 - keep polling through anything
+            # Type and code only: messages could carry the session token.
+            failures += 1
+            deco = None  # log in again next time
+            print(f"poll failed at {stage} ({type(exc).__name__}, code {error_code(exc)}), "
+                  f"attempt {failures}", flush=True)
+        time.sleep(retry_delay(interval, failures))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

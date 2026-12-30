@@ -1,0 +1,7 @@
+# Lab-only: join Docker's default bridge network so the bridge container can
+# reach a containerized lab controller. Opt in explicitly (it is NOT picked up
+# by plain `docker compose up`):
+#   docker compose -f compose.yaml -f compose.lab.yaml up --build
+services:
+  bridge:
+    network_mode: bridge

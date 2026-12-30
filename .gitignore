@@ -1,0 +1,19 @@
+# Live credentials — never commit
+.env
+*.env
+
+# Runtime state: UniFi auth keys, pushed config, and real client MACs/IPs/names
+data/
+data-ctl10.6-backup/
+
+# Local operations notes (home-network specifics)
+HANDOFF.md
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Build artifacts
+/deco-unifi-bridge
+/bridge
