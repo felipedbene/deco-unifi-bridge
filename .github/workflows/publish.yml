@@ -37,5 +37,10 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          # GHCR rejects the attestation blobs on a fresh package
+          # ("blob unknown to registry"), and a plain manifest list is
+          # friendlier to podman anyway.
+          provenance: false
+          sbom: false
           push: true
           tags: ghcr.io/${{ github.repository }}:latest
