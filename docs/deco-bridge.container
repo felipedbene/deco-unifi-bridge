@@ -1,0 +1,23 @@
+# Podman quadlet: run the bridge as a rootless systemd user service.
+# See "Start at boot" in the README. Install as
+#   ~/.config/containers/systemd/deco-bridge.container
+
+[Unit]
+Description=TP-Link Deco to UniFi bridge
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+# Or a locally built image, e.g. localhost/deco-bridge:prod with Pull=never.
+Image=ghcr.io/felipedbene/deco-unifi-bridge:latest
+ContainerName=deco-bridge
+EnvironmentFile=%h/deco-bridge/bridge.env
+Volume=%h/deco-bridge/data:/data
+Network=host
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

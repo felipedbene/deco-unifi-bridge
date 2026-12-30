@@ -93,6 +93,28 @@ with a real BE63/BE23 mesh in AP mode:
   roaming to an unbridged Deco go stale.
 - One bridge per Deco account: a second login evicts the first session.
 
+## Start at boot (rootless Podman)
+
+On the host that should run the bridge permanently (tested on Ubuntu with
+rootless Podman 5.x):
+
+```sh
+sudo loginctl enable-linger $USER      # user services run without a login session
+mkdir -p ~/deco-bridge/data
+cp env.example ~/deco-bridge/bridge.env && chmod 600 ~/deco-bridge/bridge.env  # fill it in
+mkdir -p ~/.config/containers/systemd
+cp docs/deco-bridge.container ~/.config/containers/systemd/
+systemctl --user daemon-reload
+systemctl --user start deco-bridge.service
+journalctl --user -u deco-bridge -f
+```
+
+The [quadlet](docs/deco-bridge.container) pulls `ghcr.io/felipedbene/deco-unifi-bridge`
+(log in with `podman login ghcr.io` while the package is private), restarts the bridge
+if it dies, and starts it at boot via `default.target`. For a locally built image, set
+`Image=localhost/deco-bridge:prod` and add `Pull=never` — with a name Podman doesn't
+find locally, quadlet tries to pull it and the service fails.
+
 ## Development
 
 ```sh
