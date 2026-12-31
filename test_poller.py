@@ -161,11 +161,61 @@ def test_failure_names_the_endpoint(tmp_path, capsys):
         logins.append(1)
         return fake_deco.FakeDeco(on_request=boom)
 
-    run_poller(tmp_path, connect, cycles=2)
+    run_poller(tmp_path, connect, cycles=3)
     out = capsys.readouterr().out
     assert "poll failed at wlan (ConnectionError, code None)" in out
     assert "secret" not in out  # messages may carry tokens; never logged
-    assert len(logins) == 2  # every failed poll still costs a re-login
+    # Poll 1 fails but keeps the session; poll 2's repeated transport failure
+    # drops it; poll 3 logs in again.
+    assert len(logins) == 2
+
+
+def test_a_single_transport_blip_is_absorbed(tmp_path, capsys):
+    blips = {"left": 1}
+
+    def flaky(path, form, data):
+        if form == "wlan" and blips["left"]:
+            blips["left"] -= 1
+            raise ConnectionError("blip")
+
+    logins = []
+
+    def connect():
+        logins.append(1)
+        return fake_deco.FakeDeco(on_request=flaky)
+
+    path, _ = run_poller(tmp_path, connect, cycles=2)
+    out = capsys.readouterr().out
+    assert "read wlan: retrying once (ConnectionError" in out
+    assert "poll failed" not in out and len(logins) == 1
+    assert json.load(open(path))["seq"] == 1  # both polls succeeded
+
+
+def test_api_errors_cost_a_relogin_immediately(tmp_path, capsys):
+    from tplink_deco_api.exceptions import ApiError
+
+    def evicted(path, form, data):
+        if form == "device_list":
+            raise ApiError(-40401)
+
+    logins = []
+
+    def connect():
+        logins.append(1)
+        return fake_deco.FakeDeco(on_request=evicted)
+
+    run_poller(tmp_path, connect, cycles=2)
+    out = capsys.readouterr().out
+    assert out.count("poll failed at device_list (ApiError, code -40401)") == 2
+    assert "retrying" not in out  # API errors are never retried in place
+    assert len(logins) == 2
+
+
+def test_only_statusless_transport_errors_are_transient():
+    assert poller.transient(TransportError("x"))
+    assert poller.transient(ConnectionError("x"))
+    assert not poller.transient(TransportError("x", status_code=403))
+    assert not poller.transient(ValueError("x"))
 
 
 def test_one_summary_line_instead_of_a_line_per_poll(tmp_path, capsys):

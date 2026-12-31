@@ -25,7 +25,18 @@ try:
     from tplink_deco_api.auth.transport import HttpTransport as _HttpTransport
     from tplink_deco_api.exceptions import TransportError as _TransportError
 except ImportError:  # a future library layout: keep-alive quietly stays off
-    _HttpTransport = None
+    _HttpTransport = _TransportError = None
+
+_NETWORK = (ConnectionError, TimeoutError) + ((_TransportError,) if _TransportError else ())
+
+
+def transient(exc):
+    """A transport-level failure worth one more try on the same session.
+
+    A reply with an HTTP status is not: the Deco answered — most likely the
+    session was evicted — so only a re-login can help.
+    """
+    return isinstance(exc, _NETWORK) and getattr(exc, "status_code", None) is None
 
 BANDS = {"band2_4": "2g", "band5": "5g", "band5_1": "5g", "band5_2": "5g",
          "band6": "6g", "band6_2": "6g"}
@@ -170,11 +181,19 @@ def snapshot(deco):
 
     def read(name, path, form, data):
         t0 = time.monotonic()
-        try:
-            result = deco.request(path, form, data)
-        except Exception as exc:
-            exc.endpoint = name  # names the failing read in the poll-failure line
-            raise
+        for retry in (False, True):
+            try:
+                result = deco.request(path, form, data)
+                break
+            except Exception as exc:
+                if not retry and transient(exc):
+                    # One transport blip shouldn't cost the poll, let alone a
+                    # re-login. Type and code only: messages could carry the token.
+                    print(f"read {name}: retrying once ({type(exc).__name__}, "
+                          f"code {error_code(exc)})", flush=True)
+                    continue
+                exc.endpoint = name  # names the failing read in the poll-failure line
+                raise
         ms = round((time.monotonic() - t0) * 1000)
         if name == "client_list":
             read_ms["client_list"].append(ms)
@@ -393,6 +412,7 @@ def write_state(path, state):
 def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic, cycles=None):
     """Poll forever (or for `cycles` polls, in tests), keeping `path` fresh."""
     deco, failures, seq = None, 0, 0
+    net_fails = 0  # consecutive polls this session lost to transport errors
     summary = Summary(clock=clock)
     while cycles is None or cycles > 0:
         cycles = None if cycles is None else cycles - 1
@@ -404,15 +424,18 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
             state["seq"] = seq  # lets the bridge skip informs for unchanged data
             seq += 1
             write_state(path, state)
-            failures = 0
+            failures, net_fails = 0, 0
             summary.record(state["poll_ms"])
             if ops:
                 try_writes(deco, os.path.dirname(path) or ".", state, ops)
         except Exception as exc:  # noqa: BLE001 - keep polling through anything
             # Type and code only: messages could carry the session token.
             failures += 1
-            deco = None  # log in again next time
             summary.record()
+            if transient(exc) and deco is not None and net_fails == 0:
+                net_fails = 1  # keep the session: one lost poll is not an eviction
+            else:
+                deco, net_fails = None, 0  # auth/API error, or repeated: log in again
             print(f"poll failed at {getattr(exc, 'endpoint', stage)} "
                   f"({type(exc).__name__}, code {error_code(exc)}), attempt {failures}",
                   flush=True)
