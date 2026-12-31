@@ -111,6 +111,14 @@ systemctl --user start deco-bridge.service
 journalctl --user -u deco-bridge -f
 ```
 
+**Already running the bridge on this host** (compose or a manual container)? Stop
+it first and migrate instead of starting fresh: move the existing `data/` contents
+(`ap-*.json` hold the adopted session keys — with an empty data dir the controller
+rejects the informs until every AP is forgotten and re-adopted) into
+`~/deco-bridge/data`, and copy your working `.env`, not `env.example`, to
+`bridge.env`. Never leave both deployments running: a second login evicts the
+first Deco session.
+
 The [quadlet](docs/deco-bridge.container) pulls `ghcr.io/felipedbene/deco-unifi-bridge`
 (log in with `podman login ghcr.io` while the package is private), restarts the bridge
 if it dies, and starts it at boot via `default.target`. For a locally built image, set
@@ -129,8 +137,11 @@ curl -sk -H "X-API-KEY: $KEY"   https://<controller>/proxy/network/api/s/default
 curl -sk -H "X-API-KEY: $KEY"   https://<controller>/proxy/network/api/s/default/stat/sta      # clients with ap_mac/essid
 ```
 
-Comparing `stat/sta` against `data/deco.json` catches placement drift in one
-loop. Treat the key like a password: it grants whatever its role grants, so
+`-k` skips TLS verification because the controller ships a self-signed
+certificate; anywhere outside a trusted LAN, verify it instead
+(`--cacert` with the controller's certificate) so the key can't be
+captured by a man-in-the-middle. Comparing `stat/sta` against
+`data/deco.json` catches placement drift in one loop. Treat the key like a password: it grants whatever its role grants, so
 scope it read-only if your controller version allows and delete it when done.
 
 ## Development
