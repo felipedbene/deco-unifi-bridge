@@ -352,6 +352,10 @@ func wlanIDs(cfg string) map[string]string {
 	return out
 }
 
+// informRetryDelay is how soon a failed inform is retried, once, before the
+// loop falls back to the controller-dictated interval.
+const informRetryDelay = 2 * time.Second
+
 func (a *ap) run(ctx context.Context) {
 	interval := 10 * time.Second
 	last := 0
@@ -362,6 +366,19 @@ func (a *ap) run(ctx context.Context) {
 		a.mu.Unlock()
 		if online {
 			status, next, err := a.informOnce(ctx)
+			if err != nil && ctx.Err() == nil {
+				// One quick retry: at production intervals a single failed
+				// inform would otherwise sit out the whole interval and could
+				// blow the controller's disconnect deadline (last inform +
+				// interval + slack).
+				log.Printf("%s: inform: %v (retrying in %s)", a.name, err, informRetryDelay)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(informRetryDelay):
+				}
+				status, next, err = a.informOnce(ctx)
+			}
 			if next > 0 {
 				// Log changes only: the controller repeats the same interval
 				// in every reply, but what it picks in production is the
@@ -373,7 +390,7 @@ func (a *ap) run(ctx context.Context) {
 				interval = min(max(next, 2*time.Second), time.Minute)
 			}
 			if err != nil && ctx.Err() == nil {
-				log.Printf("%s: inform: %v", a.name, err)
+				log.Printf("%s: inform retry: %v", a.name, err)
 			}
 			if status != last && status != 0 {
 				last = status
