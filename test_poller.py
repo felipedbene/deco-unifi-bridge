@@ -284,6 +284,23 @@ def test_an_unplaced_client_in_single_mode_forces_a_reverify(tmp_path, capsys):
     assert out.count("keeping per-node reads") == 1  # poll 3 verified and stayed
 
 
+def test_fixed_rate_cadence_subtracts_the_poll_duration(tmp_path):
+    clock = Clock()
+    tick = lambda *a: setattr(clock, "now", clock.now + 1)  # every read takes 1s
+    deco = fake_deco.FakeDeco(on_request=tick)
+    run_poller(tmp_path, lambda: deco, cycles=3, clock=clock)
+    # Poll 1 makes 5 reads (incl. the "default" probe); polls 2-3 make 2.
+    assert clock.sleeps == [10, 13, 13]  # 15s cadence minus the time the reads took
+
+
+def test_a_slow_deco_is_never_polled_back_to_back(tmp_path):
+    clock = Clock()
+    tick = lambda *a: setattr(clock, "now", clock.now + 4)  # 20s of reads per poll
+    deco = fake_deco.FakeDeco(on_request=tick)
+    run_poller(tmp_path, lambda: deco, cycles=2, clock=clock)
+    assert clock.sleeps[0] == 5  # overrun: the 5s idle floor, and no catch-up burst
+
+
 def test_only_statusless_transport_errors_are_transient():
     assert poller.transient(TransportError("x"))
     assert poller.transient(ConnectionError("x"))

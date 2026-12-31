@@ -38,6 +38,7 @@ def transient(exc):
     """
     return isinstance(exc, _NETWORK) and getattr(exc, "status_code", None) is None
 
+
 BANDS = {"band2_4": "2g", "band5": "5g", "band5_1": "5g", "band5_2": "5g",
          "band6": "6g", "band6_2": "6g"}
 READ = {"operation": "read"}
@@ -508,8 +509,11 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
     net_fails = 0  # consecutive polls this session lost to transport errors
     summary = Summary(clock=clock)
     wlan_cache, client_mode = WlanCache(), ClientMode()
+    deadline = None  # fixed-rate schedule anchor: when this poll was due
     while cycles is None or cycles > 0:
         cycles = None if cycles is None else cycles - 1
+        if deadline is None:
+            deadline = clock()
         stage = "login"
         try:
             if deco is None:
@@ -536,7 +540,18 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
             print(f"poll failed at {getattr(exc, 'endpoint', stage)} "
                   f"({type(exc).__name__}, code {error_code(exc)}), attempt {failures}",
                   flush=True)
-        sleep(retry_delay(interval, failures))
+        if failures:
+            deadline = None  # re-anchor on the next success; never burst to catch up
+            sleep(retry_delay(interval, failures))
+        else:
+            # Fixed rate: each poll is due `interval` after the last was due,
+            # so the time the reads take no longer stretches the cadence. A
+            # 5s idle floor keeps a slow Deco from being polled back-to-back.
+            deadline += interval
+            wait = deadline - clock()
+            if wait < 5:
+                wait, deadline = 5, clock() + 5
+            sleep(wait)
 
 
 def main():

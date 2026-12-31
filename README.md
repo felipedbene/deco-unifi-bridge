@@ -26,10 +26,13 @@ channels, and roaming events.
 Decos (local web API) ──poller.py──▶ data/deco.json ──bridge (Go)──▶ UniFi inform (:8080)
 ```
 
-- `poller.py` logs into the main Deco (`admin` + owner password), reads the
-  node, client and Wi-Fi lists every `POLL_SECONDS`, and writes one JSON
-  snapshot. Every request uses `operation: read` unless `WRITE_OPS` says
-  otherwise. Passwords and session tokens are never written anywhere.
+- `poller.py` logs into the main Deco (`admin` + owner password) and keeps
+  one JSON snapshot fresh at a fixed `POLL_SECONDS` cadence, over a single
+  keep-alive TLS connection: node and client lists every poll (collapsed to
+  one combined client read once the firmware proves it places every client),
+  Wi-Fi settings every ~20 polls, cached in between. Every request uses
+  `operation: read` unless `WRITE_OPS` says otherwise. Passwords and session
+  tokens are never written anywhere.
 - The Go bridge (built on [`oddparts.dev/unifi-emu`](https://oddparts.dev))
   emulates one AP per Deco with a derived, locally administered MAC
   (`02:dc:…`) and a derived IP in `198.18.0.0/15` — using the Deco's real
@@ -60,7 +63,8 @@ lab network overlay: `docker compose -f compose.yaml -f compose.lab.yaml up`.
 | `INFORM_URL` | — | UniFi inform URL, e.g. `http://controller:8080/inform` (resolved to an IP; controllers reject hostnames) |
 | `ONLY_DECO` | all | bridge a single Deco, by MAC |
 | `WRITE_OPS` | empty | UniFi actions to really apply: `block`, `locate`, `reboot` |
-| `POLL_SECONDS` | `15` | Deco poll interval |
+| `POLL_SECONDS` | `15` | target poll cadence: each poll is due this many seconds after the last was due, however long the reads take, with a 5 s idle floor between polls |
+| `DECO_KEEPALIVE` | on | `off` reverts to the library's one-TLS-handshake-per-request transport |
 | `AP_MODEL` | `U7PRO` | emulated AP model |
 | `GATEWAY` | `off` | emulate a gateway too (`on` = UXG); keep off on any site with a real one |
 | `DATA_DIR` / `STATE_FILE` | `/data` / `deco.json` | state location |
