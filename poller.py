@@ -12,11 +12,20 @@ actions, which the bridge queues as files in DATA_DIR. Nothing else is written.
     poller.py            keep STATE_FILE up to date
 """
 
+import http.client
 import json
 import os
 import sys
 import time
+import urllib.parse
 from base64 import b64decode, b64encode
+
+try:
+    from tplink_deco_api._json import loads as _loads
+    from tplink_deco_api.auth.transport import HttpTransport as _HttpTransport
+    from tplink_deco_api.exceptions import TransportError as _TransportError
+except ImportError:  # a future library layout: keep-alive quietly stays off
+    _HttpTransport = None
 
 BANDS = {"band2_4": "2g", "band5": "5g", "band5_1": "5g", "band5_2": "5g",
          "band6": "6g", "band6_2": "6g"}
@@ -73,6 +82,86 @@ def read_wlans(result):
             out.append({"band": band, "kind": "iot", "ssid": text(iot["ssid"]),
                         "channel": channels.get(band, 0), "width": ""})
     return out
+
+
+if _HttpTransport is not None:
+    class KeepAliveTransport(_HttpTransport):
+        """One HTTPS connection for every request, instead of one per request.
+
+        The library's stock transport opens a fresh TLS connection per POST —
+        ~2s of handshake on the Deco's embedded server, six times a snapshot.
+        This one keeps the connection open and reconnects transparently when
+        the Deco closes it. A request is resent only when it got no response
+        on a REUSED connection (the stale keep-alive case), never on a fresh
+        one, so no request can reach the Deco twice.
+        """
+
+        def __init__(self, timeout=10.0, conn_factory=None):
+            super().__init__(timeout=timeout)
+            self._conn = None
+            self._conn_factory = conn_factory or (
+                lambda host, port: http.client.HTTPSConnection(
+                    host, port, timeout=self.timeout, context=self._ssl_ctx))
+
+        def close(self):
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except OSError:
+                    pass
+                self._conn = None
+
+        def _post(self, url, data):
+            parts = urllib.parse.urlsplit(url)
+            path = parts.path + (f"?{parts.query}" if parts.query else "")
+            headers = {"Content-Type": "application/json"}
+            if self._cookie:
+                headers["Cookie"] = self._cookie
+            for last in (False, True):
+                reused = self._conn is not None
+                conn = self._conn or self._conn_factory(parts.hostname or "", parts.port or 443)
+                self._conn = conn
+                try:
+                    conn.request("POST", path, body=data, headers=headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                except (http.client.HTTPException, OSError) as exc:
+                    self.close()
+                    if reused and not last:
+                        continue  # the Deco closed the idle connection; retry fresh
+                    message = f"Failed to POST: {type(exc).__name__}"
+                    raise _TransportError(message) from exc
+                self._capture_cookie(resp)
+                if resp.will_close:
+                    self.close()
+                if resp.status >= 400:
+                    self.close()
+                    raise _TransportError(f"Failed to POST: HTTP {resp.status}",
+                                          status_code=resp.status)
+                return _loads(body)
+            raise AssertionError("unreachable")
+else:
+    KeepAliveTransport = None
+
+
+def upgrade_transport(deco):
+    """Swap the client's transport for the keep-alive one.
+
+    Keeps the stock per-request transport when DECO_KEEPALIVE=off, or when the
+    library's internals don't look like the ones this was written against.
+    """
+    if os.environ.get("DECO_KEEPALIVE", "").lower() in ("off", "0", "no", "false"):
+        return deco
+    try:
+        stock = deco._transport
+        if KeepAliveTransport is None or not isinstance(stock, _HttpTransport):
+            return deco
+        fresh = KeepAliveTransport(timeout=stock.timeout)
+        fresh._cookie = stock._cookie
+        deco._transport = fresh
+    except (AttributeError, TypeError):
+        pass  # incompatible internals: the stock transport still works
+    return deco
 
 
 def snapshot(deco):
@@ -334,7 +423,8 @@ def main():
     from tplink_deco_api import DecoClient
 
     def connect():
-        deco = DecoClient(os.environ["DECO_HOST"], "admin", os.environ["DECO_PASSWORD"])
+        deco = upgrade_transport(
+            DecoClient(os.environ["DECO_HOST"], "admin", os.environ["DECO_PASSWORD"]))
         deco.login()
         return deco
 

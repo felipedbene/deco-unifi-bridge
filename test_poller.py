@@ -2,6 +2,10 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+from tplink_deco_api import DecoClient
+from tplink_deco_api.exceptions import TransportError
+
 sys.path.insert(0, str(Path(__file__).parent / "testdata"))
 import fake_deco
 import poller
@@ -170,6 +174,102 @@ def test_one_summary_line_instead_of_a_line_per_poll(tmp_path, capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 1  # one summary after ~5 min, nothing per poll
     assert "21 polls, 0 failures" in lines[0] and "median" in lines[0]
+
+
+class FakeResp:
+    def __init__(self, spec):
+        self.status = spec.get("status", 200)
+        self.will_close = spec.get("will_close", False)
+        self.headers = spec.get("headers", {})
+        self._body = json.dumps(spec.get("body", {"error_code": 0})).encode()
+
+    def read(self):
+        return self._body
+
+
+class FakeConn:
+    """Scripted connection: each script item is a response spec or an exception."""
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.requests = []
+
+    def request(self, method, path, body=None, headers=None):
+        self.requests.append((method, path, body, dict(headers or {})))
+
+    def getresponse(self):
+        step = self.script.pop(0) if self.script else ConnectionResetError("dead")
+        if isinstance(step, Exception):
+            raise step
+        return FakeResp(step)
+
+    def close(self):
+        pass
+
+
+def keepalive(*conns):
+    made = []
+
+    def factory(host, port):
+        made.append((host, port))
+        return conns[len(made) - 1]
+
+    return poller.KeepAliveTransport(conn_factory=factory), made
+
+
+URL = "https://10.0.0.1/cgi-bin/luci/;stok=tok/admin/device?form=device_list"
+
+
+def test_keepalive_reuses_one_connection_and_the_cookie():
+    conn = FakeConn({"headers": {"Set-Cookie": "sysauth=abc123; path=/"},
+                     "body": {"ok": 1}}, {}, {})
+    transport, made = keepalive(conn)
+    assert transport._post(URL, b"x") == {"ok": 1}
+    transport._post(URL, b"y")
+    transport._post(URL, b"z")
+    assert made == [("10.0.0.1", 443)]  # one TLS handshake for three posts
+    assert conn.requests[0][1].endswith("?form=device_list")
+    assert "Cookie" not in conn.requests[0][3]
+    assert conn.requests[1][3]["Cookie"] == "sysauth=abc123"
+
+
+def test_keepalive_retries_once_when_a_reused_connection_dies():
+    first = FakeConn({}, ConnectionResetError("idle close"))
+    second = FakeConn({"body": {"ok": 2}})
+    transport, made = keepalive(first, second)
+    transport._post(URL, b"a")
+    assert transport._post(URL, b"b") == {"ok": 2}
+    assert len(made) == 2 and second.requests[0][2] == b"b"  # resent once, same body
+
+
+def test_keepalive_never_retries_on_a_fresh_connection():
+    transport, made = keepalive(FakeConn(ConnectionResetError("down")))
+    with pytest.raises(TransportError):
+        transport._post(URL, b"a")
+    assert len(made) == 1  # the Deco may have seen the request: don't resend
+
+
+def test_keepalive_honors_connection_close_and_http_errors():
+    transport, made = keepalive(FakeConn({"will_close": True}), FakeConn({"status": 403}),
+                                FakeConn({}))
+    transport._post(URL, b"a")
+    with pytest.raises(TransportError) as caught:
+        transport._post(URL, b"b")
+    assert caught.value.status_code == 403
+    transport._post(URL, b"c")
+    assert len(made) == 3  # close header and HTTP error each drop the connection
+
+
+def test_upgrade_transport_swaps_unless_disabled(monkeypatch):
+    monkeypatch.delenv("DECO_KEEPALIVE", raising=False)
+    deco = DecoClient("10.0.0.1", "admin", "pw")
+    assert isinstance(poller.upgrade_transport(deco)._transport, poller.KeepAliveTransport)
+    monkeypatch.setenv("DECO_KEEPALIVE", "off")
+    deco = DecoClient("10.0.0.1", "admin", "pw")
+    assert not isinstance(poller.upgrade_transport(deco)._transport, poller.KeepAliveTransport)
+    monkeypatch.delenv("DECO_KEEPALIVE")
+    strange = object()
+    assert poller.upgrade_transport(strange) is strange  # incompatible client: no crash
 
 
 def test_iot_channel_comes_from_a_disabled_radio():
