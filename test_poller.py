@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from tplink_deco_api import DecoClient
-from tplink_deco_api.exceptions import TransportError
+from tplink_deco_api.exceptions import ApiError, TransportError
 
 sys.path.insert(0, str(Path(__file__).parent / "testdata"))
 import fake_deco
@@ -135,7 +135,7 @@ def test_state_carries_seq_and_per_read_timings(tmp_path):
     state = json.load(open(path))
     assert state["seq"] == 2  # third poll, counted from 0
     assert isinstance(state["poll_ms"], int) and state["poll_ms"] >= 0
-    assert set(state["read_ms"]) == {"device_list", "client_list", "wlan"}
+    assert set(state["read_ms"]) == {"device_list", "client_list"}  # wlan: cached
     assert len(state["read_ms"]["client_list"]) == 2  # one read per node
     assert clock.sleeps == [15, 15, 15]
 
@@ -192,8 +192,6 @@ def test_a_single_transport_blip_is_absorbed(tmp_path, capsys):
 
 
 def test_api_errors_cost_a_relogin_immediately(tmp_path, capsys):
-    from tplink_deco_api.exceptions import ApiError
-
     def evicted(path, form, data):
         if form == "device_list":
             raise ApiError(-40401)
@@ -209,6 +207,41 @@ def test_api_errors_cost_a_relogin_immediately(tmp_path, capsys):
     assert out.count("poll failed at device_list (ApiError, code -40401)") == 2
     assert "retrying" not in out  # API errors are never retried in place
     assert len(logins) == 2
+
+
+def test_wlan_is_read_every_twenty_polls_and_still_written_each_poll(tmp_path):
+    deco = fake_deco.FakeDeco()
+    path, _ = run_poller(tmp_path, lambda: deco, cycles=21)
+    assert deco.count("wlan") == 2  # polls 1 and 21
+    assert deco.count("device_list") == 21  # everything else stays per-poll
+    state = json.load(open(path))
+    assert state["wlans"] and state["seq"] == 20  # the cached copy is still written
+
+
+def test_a_failed_wlan_refresh_keeps_the_cached_copy(tmp_path, capsys):
+    deco = fake_deco.FakeDeco()
+
+    def dies_after_first(path, form, data):
+        if form == "wlan" and deco.count("wlan") > 1:
+            raise ConnectionError("down")
+
+    deco.on_request = dies_after_first
+    path, _ = run_poller(tmp_path, lambda: deco, cycles=21)
+    state = json.load(open(path))
+    assert state["seq"] == 20 and state["wlans"]  # no poll failed, wlans never blank
+    assert "keeping the cached copy" in capsys.readouterr().out
+
+
+def test_a_relogin_refreshes_the_wlan_cache(tmp_path, capsys):
+    deco = fake_deco.FakeDeco()
+
+    def evict_once(path, form, data):
+        if form == "device_list" and deco.count("device_list") == 2:
+            raise ApiError(-1)
+
+    deco.on_request = evict_once
+    run_poller(tmp_path, lambda: deco, cycles=3)
+    assert deco.count("wlan") == 2  # poll 3 re-reads: the re-login cleared the cache
 
 
 def test_only_statusless_transport_errors_are_transient():

@@ -175,7 +175,36 @@ def upgrade_transport(deco):
     return deco
 
 
-def snapshot(deco):
+class WlanCache:
+    """Wi-Fi settings change rarely: read them every ~20 polls and keep the
+    last good copy, so the state file never loses its wlans to one bad read."""
+
+    def __init__(self, every=20):
+        self.every = every
+        self.value, self.left = None, 0
+
+    def clear(self):
+        self.value, self.left = None, 0
+
+    def get(self, read):
+        if self.left > 0 and self.value:
+            self.left -= 1
+            return self.value
+        try:
+            fresh = read()
+        except Exception as exc:  # noqa: BLE001 - the cached copy still stands
+            if not self.value:
+                raise  # nothing cached yet: fail the poll, as before this tier
+            print(f"wlan: read failed ({type(exc).__name__}, code {error_code(exc)}); "
+                  "keeping the cached copy", flush=True)
+            return self.value  # left stays 0: try again next poll
+        if fresh or not self.value:
+            self.value = fresh
+        self.left = self.every - 1
+        return self.value
+
+
+def snapshot(deco, wlan_cache=None):
     began = time.monotonic()
     read_ms = {"client_list": []}
 
@@ -249,8 +278,11 @@ def snapshot(deco):
         }
         (owner["clients"] if owner else unplaced).append(client)
 
+    def read_wlan():
+        return read_wlans(read("wlan", "admin/wireless", "wlan", READ))
+
     return {"time": stamp, "nodes": nodes, "unplaced": unplaced,
-            "wlans": read_wlans(read("wlan", "admin/wireless", "wlan", READ)),
+            "wlans": read_wlan() if wlan_cache is None else wlan_cache.get(read_wlan),
             "poll_ms": round((time.monotonic() - began) * 1000), "read_ms": read_ms}
 
 
@@ -414,13 +446,16 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
     deco, failures, seq = None, 0, 0
     net_fails = 0  # consecutive polls this session lost to transport errors
     summary = Summary(clock=clock)
+    wlan_cache = WlanCache()
     while cycles is None or cycles > 0:
         cycles = None if cycles is None else cycles - 1
         stage = "login"
         try:
-            deco = deco or connect()
+            if deco is None:
+                deco = connect()
+                wlan_cache.clear()  # the Wi-Fi may have changed while we were out
             stage = "read"
-            state = snapshot(deco)
+            state = snapshot(deco, wlan_cache)
             state["seq"] = seq  # lets the bridge skip informs for unchanged data
             seq += 1
             write_state(path, state)
