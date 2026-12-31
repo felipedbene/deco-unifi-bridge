@@ -84,10 +84,10 @@ with a real BE63/BE23 mesh in AP mode:
 - **Firmware**: the AP reports the emulated model's firmware version, never
   the Deco's. The controller derives radio capabilities from that string —
   an experiment reporting the Deco's real version made it reprovision the
-  APs as legacy 802.11n and drop their WLANs. The "Update Available" badge
-  is cosmetic: UniFi's Update button is acknowledged but never touches the
-  Deco. Disable device auto-updates for the site, or the controller retries
-  nightly.
+  APs as legacy 802.11n and drop their WLANs. UniFi's Update button (and
+  site auto-update) is safe: the emulated AP accepts the upgrade on paper,
+  nothing touches the Deco, and the "Update Available" badge clears until
+  the next U7 Pro release.
 - **Config pushes** (SSIDs, radio settings, firmware) are acknowledged and
   **never applied to the Decos**.
 - A departed client stays listed for ~5 minutes: the Deco API has no
