@@ -355,6 +355,7 @@ func wlanIDs(cfg string) map[string]string {
 func (a *ap) run(ctx context.Context) {
 	interval := 10 * time.Second
 	last := 0
+	var dictated time.Duration
 	for {
 		a.mu.Lock()
 		online := a.online
@@ -362,6 +363,13 @@ func (a *ap) run(ctx context.Context) {
 		if online {
 			status, next, err := a.informOnce(ctx)
 			if next > 0 {
+				// Log changes only: the controller repeats the same interval
+				// in every reply, but what it picks in production is the
+				// evidence the freshness plan (#5) needs.
+				if next != dictated {
+					dictated = next
+					log.Printf("%s: controller inform interval %ds", a.name, int(next/time.Second))
+				}
 				interval = min(max(next, 2*time.Second), time.Minute)
 			}
 			if err != nil && ctx.Err() == nil {
