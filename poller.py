@@ -204,9 +204,51 @@ class WlanCache:
         return self.value
 
 
-def snapshot(deco, wlan_cache=None):
+def owners(nodes, seen):
+    """Which node each seen client belongs to (None = unplaced).
+
+    access_host decides; failing that, the only node that listed the client.
+    Without either, the client stays unplaced rather than being guessed.
+    """
+    out = {}
+    for addr, (c, listed_by) in seen.items():
+        host = str(c.get("access_host") or "")
+        owner = next((n for n in nodes if host and (host == n["id"] or mac(host) == n["mac"])),
+                     None)
+        if owner is None and len(listed_by) == 1:
+            owner = listed_by[0]
+        out[addr] = owner
+    return out
+
+
+class ClientMode:
+    """Whether one client_list("default") read can replace the per-node reads.
+
+    Unverified on this firmware: whether "default" fills access_host. So it is
+    probed once per login — inside the existing session, never a second login:
+    the single read must place every client on the same node as the per-node
+    reads did, nobody unplaced. single: None = verify on the next poll, then
+    True or False until the next re-login.
+    """
+
+    def __init__(self):
+        self.single = None
+
+    def clear(self):
+        self.single = None
+
+    def verify(self, nodes, per_seen, dflt_seen):
+        per, dflt = owners(nodes, per_seen), owners(nodes, dflt_seen)
+        self.single = (set(per) == set(dflt)
+                       and all(per[m] is not None and per[m] is dflt[m] for m in per))
+        print('client_list: one "default" read places every client; using it per poll'
+              if self.single else
+              'client_list: "default" read mismatch; keeping per-node reads', flush=True)
+
+
+def snapshot(deco, wlan_cache=None, client_mode=None):
     began = time.monotonic()
-    read_ms = {"client_list": []}
+    read_ms = {}
 
     def read(name, path, form, data):
         t0 = time.monotonic()
@@ -225,7 +267,7 @@ def snapshot(deco, wlan_cache=None):
                 raise
         ms = round((time.monotonic() - t0) * 1000)
         if name == "client_list":
-            read_ms["client_list"].append(ms)
+            read_ms.setdefault("client_list", []).append(ms)
         else:
             read_ms[name] = ms
         return result
@@ -243,28 +285,40 @@ def snapshot(deco, wlan_cache=None):
         "clients": [],
     } for n in raw_nodes if n.get("mac")]
 
+    def read_clients(name, device_mac):
+        params = {"device_mac": device_mac}
+        result = read(name, "admin/client", "client_list", {**READ, "params": params})
+        return [c for c in items(result, "client_list") if c.get("online") and c.get("mac")]
+
+    def per_node_seen():
+        # Ask each node for its own clients. If the firmware ignores the node
+        # and returns everyone every time, access_host still decides below.
+        seen = {}
+        for node in nodes:
+            for c in read_clients("client_list", node["mac"].replace(":", "-").upper()):
+                seen.setdefault(mac(c["mac"]), (c, []))[1].append(node)
+        return seen
+
+    def default_seen():
+        # One read for all nodes; placement can then only come from access_host.
+        return {mac(c["mac"]): (c, []) for c in read_clients("client_list_default", "default")}
+
     # The snapshot's timestamp is taken as the client reads START: clients are
     # the most volatile data, and stamping at the end would understate their
     # age by the whole read phase.
     stamp = int(time.time())
 
-    # Ask each node for its own clients. If the firmware ignores the node and
-    # returns everyone every time, access_host decides; without either, the
-    # client stays unplaced rather than being guessed onto a Deco.
-    seen = {}
-    for node in nodes:
-        params = {"device_mac": node["mac"].replace(":", "-").upper()}
-        result = read("client_list", "admin/client", "client_list", {**READ, "params": params})
-        for c in items(result, "client_list"):
-            if c.get("online") and c.get("mac"):
-                seen.setdefault(mac(c["mac"]), (c, []))[1].append(node)
+    if client_mode is not None and client_mode.single:
+        seen = default_seen()
+    else:
+        seen = per_node_seen()
+        if client_mode is not None and client_mode.single is None:
+            client_mode.verify(nodes, seen, default_seen())
 
     unplaced = []
-    for addr, (c, listed_by) in seen.items():
-        host = str(c.get("access_host") or "")
-        owner = next((n for n in nodes if host and (host == n["id"] or mac(host) == n["mac"])), None)
-        if owner is None and len(listed_by) == 1:
-            owner = listed_by[0]
+    placed = owners(nodes, seen)
+    for addr, (c, _) in seen.items():
+        owner = placed[addr]
         client = {
             "mac": addr,
             "ip": str(c.get("ip") or ""),
@@ -277,6 +331,13 @@ def snapshot(deco, wlan_cache=None):
             "down_kBps": int(c.get("down_speed") or 0),
         }
         (owner["clients"] if owner else unplaced).append(client)
+
+    if client_mode is not None and client_mode.single and unplaced:
+        # "default" stopped placing someone (new client, firmware change):
+        # next poll goes back to per-node reads and verifies again.
+        client_mode.clear()
+        print('client_list: unplaced client in "default" mode; re-verifying next poll',
+              flush=True)
 
     def read_wlan():
         return read_wlans(read("wlan", "admin/wireless", "wlan", READ))
@@ -446,7 +507,7 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
     deco, failures, seq = None, 0, 0
     net_fails = 0  # consecutive polls this session lost to transport errors
     summary = Summary(clock=clock)
-    wlan_cache = WlanCache()
+    wlan_cache, client_mode = WlanCache(), ClientMode()
     while cycles is None or cycles > 0:
         cycles = None if cycles is None else cycles - 1
         stage = "login"
@@ -454,8 +515,9 @@ def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic,
             if deco is None:
                 deco = connect()
                 wlan_cache.clear()  # the Wi-Fi may have changed while we were out
+                client_mode.clear()  # and the single-read shortcut re-earns its keep
             stage = "read"
-            state = snapshot(deco, wlan_cache)
+            state = snapshot(deco, wlan_cache, client_mode)
             state["seq"] = seq  # lets the bridge skip informs for unchanged data
             seq += 1
             write_state(path, state)

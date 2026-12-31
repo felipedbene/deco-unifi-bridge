@@ -135,8 +135,8 @@ def test_state_carries_seq_and_per_read_timings(tmp_path):
     state = json.load(open(path))
     assert state["seq"] == 2  # third poll, counted from 0
     assert isinstance(state["poll_ms"], int) and state["poll_ms"] >= 0
-    assert set(state["read_ms"]) == {"device_list", "client_list"}  # wlan: cached
-    assert len(state["read_ms"]["client_list"]) == 2  # one read per node
+    # By poll 3 the single-read mode is verified and wlan comes from the cache.
+    assert set(state["read_ms"]) == {"device_list", "client_list_default"}
     assert clock.sleeps == [15, 15, 15]
 
 
@@ -244,6 +244,46 @@ def test_a_relogin_refreshes_the_wlan_cache(tmp_path, capsys):
     assert deco.count("wlan") == 2  # poll 3 re-reads: the re-login cleared the cache
 
 
+def test_verified_default_read_replaces_the_per_node_reads(tmp_path, capsys):
+    deco = fake_deco.FakeDeco()
+    path, _ = run_poller(tmp_path, lambda: deco, cycles=3)
+    # Poll 1 probes: 2 per-node reads + 1 "default"; polls 2-3 use one read each.
+    assert deco.calls.count(("client_list", "default")) == 3
+    assert deco.count("client_list") == 5
+    assert capsys.readouterr().out.count("places every client") == 1
+    state = json.load(open(path))
+    assert placed(state) == WANT and not state["unplaced"]
+
+
+def test_default_without_access_host_stays_per_node(tmp_path, capsys):
+    deco = fake_deco.FakeDeco(default_access_host=False)
+    path, _ = run_poller(tmp_path, lambda: deco, cycles=3)
+    assert deco.calls.count(("client_list", "default")) == 1  # the probe only
+    assert deco.count("client_list") == 7  # 3 polls x 2 per-node reads + probe
+    assert capsys.readouterr().out.count("keeping per-node reads") == 1
+    state = json.load(open(path))
+    assert placed(state) == WANT and not state["unplaced"]
+
+
+def test_an_unplaced_client_in_single_mode_forces_a_reverify(tmp_path, capsys):
+    deco = fake_deco.FakeDeco()
+    ghost = {**fake_deco.CLIENTS[0], "mac": "AA-BB-CC-00-00-99", "access_host": "nowhere"}
+    real = deco.request
+
+    def request(path, form, data):  # the ghost roams in after the first poll
+        result = real(path, form, data)
+        if (form == "client_list" and (data.get("params") or {}).get("device_mac") == "default"
+                and deco.count("device_list") >= 2):
+            result = {"client_list": result["client_list"] + [ghost]}
+        return result
+
+    deco.request = request
+    run_poller(tmp_path, lambda: deco, cycles=3)
+    out = capsys.readouterr().out
+    assert "re-verifying next poll" in out  # poll 2 couldn't place the ghost
+    assert out.count("keeping per-node reads") == 1  # poll 3 verified and stayed
+
+
 def test_only_statusless_transport_errors_are_transient():
     assert poller.transient(TransportError("x"))
     assert poller.transient(ConnectionError("x"))
@@ -255,8 +295,10 @@ def test_one_summary_line_instead_of_a_line_per_poll(tmp_path, capsys):
     deco = fake_deco.FakeDeco()
     run_poller(tmp_path, lambda: deco, cycles=25)  # 25 polls at 15s = 360s
     lines = capsys.readouterr().out.strip().splitlines()
-    assert len(lines) == 1  # one summary after ~5 min, nothing per poll
-    assert "21 polls, 0 failures" in lines[0] and "median" in lines[0]
+    summaries = [line for line in lines if "polls" in line]
+    assert len(summaries) == 1  # one summary after ~5 min, nothing per poll
+    assert "21 polls, 0 failures" in summaries[0] and "median" in summaries[0]
+    assert len(lines) == 2  # the only other line: the client_list mode decision
 
 
 class FakeResp:

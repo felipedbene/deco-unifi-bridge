@@ -39,8 +39,9 @@ class FakeDeco:
     "unblock", "reboot", "write"); anything else still trips the assert.
     """
 
-    def __init__(self, per_node=True, writable=(), on_request=None):
+    def __init__(self, per_node=True, writable=(), on_request=None, default_access_host=True):
         self.per_node = per_node
+        self.default_access_host = default_access_host  # does "default" fill access_host?
         self.writable = set(writable)
         self.blocked = {}  # router MAC -> block entry
         self.rebooted = []
@@ -65,7 +66,11 @@ class FakeDeco:
             return WLAN
         if form == "led":
             return {"settings": {"enable": self.led}}
-        want = next(n["device_id"] for n in NODES if n["mac"] == data["params"]["device_mac"])
+        device_mac = data["params"]["device_mac"]
+        if device_mac == "default":  # one list for the whole mesh
+            keep = self.default_access_host
+            return {"client_list": [c if keep else {**c, "access_host": ""} for c in CLIENTS]}
+        want = next(n["device_id"] for n in NODES if n["mac"] == device_mac)
         return {"client_list": [c for c in CLIENTS if not self.per_node or c["access_host"] == want]}
 
     def _write(self, path, form, op, params):
