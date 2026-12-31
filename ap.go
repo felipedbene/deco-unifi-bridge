@@ -101,9 +101,16 @@ func (b *bridge) refresh(ctx context.Context, st *meshState, now time.Time) {
 	}
 }
 
+// usageGrace is how long a client's usage record survives without the client
+// appearing in a snapshot. A client absent from a single poll is usually a
+// sampling artifact, not a disconnect; forgetting its record immediately made
+// its return look like a reconnect in UniFi (uptime 0, counters reset).
+const usageGrace = 2 * time.Minute
+
 type usage struct {
-	since  time.Time
-	tx, rx int64
+	since    time.Time
+	lastSeen time.Time
+	tx, rx   int64
 }
 
 type ap struct {
@@ -181,13 +188,23 @@ func (a *ap) update(n node, wlans []wlan, at time.Time) {
 	next := make(map[string]*usage, len(n.Clients))
 	for _, c := range n.Clients {
 		u := a.usage[c.MAC]
-		if u == nil {
+		if u == nil || at.Sub(u.lastSeen) > usageGrace {
 			u = &usage{since: at}
 		} else {
 			u.tx += c.Down * 1000 * elapsed // AP to client
 			u.rx += c.Up * 1000 * elapsed
 		}
+		u.lastSeen = at
 		next[c.MAC] = u
+	}
+	// Keep records of recently seen clients so a brief dropout doesn't reset
+	// since or the counters (issue #6). The client still vanishes from the
+	// reported sta_table — fill only walks n.Clients — and nothing accrues to
+	// tx/rx while it is absent.
+	for mac, u := range a.usage {
+		if next[mac] == nil && at.Sub(u.lastSeen) <= usageGrace {
+			next[mac] = u
+		}
 	}
 	a.node, a.wlans, a.at, a.usage = n, wlans, at, next
 }

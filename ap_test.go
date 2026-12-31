@@ -7,9 +7,69 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"oddparts.dev/unifi-emu/inform"
 )
+
+func TestUpdateUsageGrace(t *testing.T) {
+	const mac = "11:22:33:44:55:66"
+	t0 := time.Unix(1735600000, 0)
+	type step struct {
+		sec     int // seconds after t0
+		present bool
+	}
+	for _, tt := range []struct {
+		name           string
+		steps          []step
+		wantSinceSec   int
+		wantTx, wantRx int64
+	}{
+		{
+			// 15s of accumulation per present-after-present update (down 3,
+			// up 2 kB/s); the absent snapshot at 30s must add nothing.
+			name:         "absent one snapshot keeps since and counters",
+			steps:        []step{{0, true}, {15, true}, {30, false}, {45, true}},
+			wantSinceSec: 0,
+			wantTx:       2 * 3 * 1000 * 15,
+			wantRx:       2 * 2 * 1000 * 15,
+		},
+		{
+			name:         "return after the grace period starts fresh",
+			steps:        []step{{0, true}, {15, false}, {140, true}},
+			wantSinceSec: 140,
+		},
+		{
+			name:         "record dropped at a snapshot past the grace period",
+			steps:        []step{{0, true}, {15, false}, {140, false}, {150, true}},
+			wantSinceSec: 150,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &ap{usage: map[string]*usage{}}
+			for _, s := range tt.steps {
+				n := node{MAC: "aa:bb:cc:dd:ee:ff"}
+				if s.present {
+					n.Clients = []client{{MAC: mac, Band: "5g", Up: 2, Down: 3}}
+				}
+				a.update(n, nil, t0.Add(time.Duration(s.sec)*time.Second))
+				if !s.present && len(a.node.Clients) != 0 {
+					t.Fatalf("after absent snapshot at %ds, node still lists clients: %+v", s.sec, a.node.Clients)
+				}
+			}
+			u := a.usage[mac]
+			if u == nil {
+				t.Fatal("no usage record after the final (present) snapshot")
+			}
+			if want := t0.Add(time.Duration(tt.wantSinceSec) * time.Second); !u.since.Equal(want) {
+				t.Errorf("since = %v, want %v (t0+%ds)", u.since, want, tt.wantSinceSec)
+			}
+			if u.tx != tt.wantTx || u.rx != tt.wantRx {
+				t.Errorf("tx, rx = %d, %d, want %d, %d", u.tx, u.rx, tt.wantTx, tt.wantRx)
+			}
+		})
+	}
+}
 
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
