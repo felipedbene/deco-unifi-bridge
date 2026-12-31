@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./... && go build ./...
+      - run: go vet ./... && go build ./... && go test ./...
       - uses: astral-sh/setup-uv@v5
       - run: uv run --with pytest --with tplink-deco-api==2.2.0 --python 3.14 -m pytest -q test_poller.py
 

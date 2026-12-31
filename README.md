@@ -18,7 +18,7 @@ UniFi only manages Ubiquiti hardware, so a Deco mesh behind a UniFi gateway
 shows up as a pile of anonymous wired clients. This bridge polls the Decos'
 local web API (read-only by default), and speaks the UniFi inform protocol so
 each Deco appears as an adopted U7 Pro: per-AP client lists, SSIDs, bands,
-channels, roaming events, and the Deco's real firmware version.
+channels, and roaming events.
 
 ## How it works
 
