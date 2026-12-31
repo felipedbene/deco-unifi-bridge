@@ -76,7 +76,24 @@ def read_wlans(result):
 
 
 def snapshot(deco):
-    raw_nodes = items(deco.request("admin/device", "device_list", READ), "device_list")
+    began = time.monotonic()
+    read_ms = {"client_list": []}
+
+    def read(name, path, form, data):
+        t0 = time.monotonic()
+        try:
+            result = deco.request(path, form, data)
+        except Exception as exc:
+            exc.endpoint = name  # names the failing read in the poll-failure line
+            raise
+        ms = round((time.monotonic() - t0) * 1000)
+        if name == "client_list":
+            read_ms["client_list"].append(ms)
+        else:
+            read_ms[name] = ms
+        return result
+
+    raw_nodes = items(read("device_list", "admin/device", "device_list", READ), "device_list")
     nodes = [{
         "mac": mac(n.get("mac")),
         "id": str(n.get("device_id") or ""),
@@ -89,13 +106,18 @@ def snapshot(deco):
         "clients": [],
     } for n in raw_nodes if n.get("mac")]
 
+    # The snapshot's timestamp is taken as the client reads START: clients are
+    # the most volatile data, and stamping at the end would understate their
+    # age by the whole read phase.
+    stamp = int(time.time())
+
     # Ask each node for its own clients. If the firmware ignores the node and
     # returns everyone every time, access_host decides; without either, the
     # client stays unplaced rather than being guessed onto a Deco.
     seen = {}
     for node in nodes:
         params = {"device_mac": node["mac"].replace(":", "-").upper()}
-        result = deco.request("admin/client", "client_list", {**READ, "params": params})
+        result = read("client_list", "admin/client", "client_list", {**READ, "params": params})
         for c in items(result, "client_list"):
             if c.get("online") and c.get("mac"):
                 seen.setdefault(mac(c["mac"]), (c, []))[1].append(node)
@@ -119,8 +141,9 @@ def snapshot(deco):
         }
         (owner["clients"] if owner else unplaced).append(client)
 
-    return {"time": int(time.time()), "nodes": nodes, "unplaced": unplaced,
-            "wlans": read_wlans(deco.request("admin/wireless", "wlan", READ))}
+    return {"time": stamp, "nodes": nodes, "unplaced": unplaced,
+            "wlans": read_wlans(read("wlan", "admin/wireless", "wlan", READ)),
+            "poll_ms": round((time.monotonic() - began) * 1000), "read_ms": read_ms}
 
 
 def report(state):
@@ -244,12 +267,67 @@ def apply_writes(deco, data_dir, state, ops, allowed=None):
             print(f"write: mesh LEDs {'on' if want_led else 'off (locate)'}", flush=True)
 
 
+class Summary:
+    """One log line roughly every 5 minutes, instead of a line per poll."""
+
+    def __init__(self, period=300, clock=time.monotonic):
+        self.period, self.clock = period, clock
+        self.since = clock()
+        self.polls, self.failures, self.poll_ms = 0, 0, []
+
+    def record(self, poll_ms=None):
+        """Count one poll (poll_ms=None means it failed) and summarize when due."""
+        if poll_ms is None:
+            self.failures += 1
+        else:
+            self.polls += 1
+            self.poll_ms.append(poll_ms)
+        now = self.clock()
+        if now - self.since < self.period:
+            return
+        ms = sorted(self.poll_ms)
+        line = f"last {round(now - self.since)}s: {self.polls} polls, {self.failures} failures"
+        if ms:
+            line += f", poll_ms median {ms[len(ms) // 2]} max {ms[-1]}"
+        print(line, flush=True)
+        self.since, self.polls, self.failures, self.poll_ms = now, 0, 0, []
+
+
 def write_state(path, state):
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(state, f)
     os.replace(tmp, path)
+
+
+def run(connect, path, interval, ops, *, sleep=time.sleep, clock=time.monotonic, cycles=None):
+    """Poll forever (or for `cycles` polls, in tests), keeping `path` fresh."""
+    deco, failures, seq = None, 0, 0
+    summary = Summary(clock=clock)
+    while cycles is None or cycles > 0:
+        cycles = None if cycles is None else cycles - 1
+        stage = "login"
+        try:
+            deco = deco or connect()
+            stage = "read"
+            state = snapshot(deco)
+            state["seq"] = seq  # lets the bridge skip informs for unchanged data
+            seq += 1
+            write_state(path, state)
+            failures = 0
+            summary.record(state["poll_ms"])
+            if ops:
+                try_writes(deco, os.path.dirname(path) or ".", state, ops)
+        except Exception as exc:  # noqa: BLE001 - keep polling through anything
+            # Type and code only: messages could carry the session token.
+            failures += 1
+            deco = None  # log in again next time
+            summary.record()
+            print(f"poll failed at {getattr(exc, 'endpoint', stage)} "
+                  f"({type(exc).__name__}, code {error_code(exc)}), attempt {failures}",
+                  flush=True)
+        sleep(retry_delay(interval, failures))
 
 
 def main():
@@ -271,24 +349,7 @@ def main():
         print(f"WRITE_OPS: unknown op {unknown!r} ignored (known: {', '.join(sorted(WRITE_OPS))})",
               flush=True)
     ops &= WRITE_OPS
-    deco, failures = None, 0
-    while True:
-        stage = "login"
-        try:
-            deco = deco or connect()
-            stage = "read"
-            state = snapshot(deco)
-            write_state(path, state)
-            failures = 0
-            if ops:
-                try_writes(deco, os.path.dirname(path) or ".", state, ops)
-        except Exception as exc:  # noqa: BLE001 - keep polling through anything
-            # Type and code only: messages could carry the session token.
-            failures += 1
-            deco = None  # log in again next time
-            print(f"poll failed at {stage} ({type(exc).__name__}, code {error_code(exc)}), "
-                  f"attempt {failures}", flush=True)
-        time.sleep(retry_delay(interval, failures))
+    run(connect, path, interval, ops)
 
 
 if __name__ == "__main__":

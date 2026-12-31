@@ -103,6 +103,75 @@ def test_first_retries_are_quick_then_back_off():
     assert waits == [15, 5, 10, 20, 30, 60, 120, 240, 300, 300]
 
 
+class Clock:
+    """A fake monotonic clock whose sleep() just advances time."""
+
+    def __init__(self, start=0.0):
+        self.now = start
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def run_poller(tmp_path, connect, cycles, interval=15, clock=None):
+    clock = clock or Clock()
+    path = str(tmp_path / "deco.json")
+    poller.run(connect, path, interval, set(), sleep=clock.sleep, clock=clock, cycles=cycles)
+    return path, clock
+
+
+def test_state_carries_seq_and_per_read_timings(tmp_path):
+    deco = fake_deco.FakeDeco()
+    path, clock = run_poller(tmp_path, lambda: deco, cycles=3)
+    state = json.load(open(path))
+    assert state["seq"] == 2  # third poll, counted from 0
+    assert isinstance(state["poll_ms"], int) and state["poll_ms"] >= 0
+    assert set(state["read_ms"]) == {"device_list", "client_list", "wlan"}
+    assert len(state["read_ms"]["client_list"]) == 2  # one read per node
+    assert clock.sleeps == [15, 15, 15]
+
+
+def test_time_is_stamped_before_the_client_reads(tmp_path, monkeypatch):
+    now = {"t": 1000}
+    monkeypatch.setattr(poller.time, "time", lambda: now["t"])
+    tick = lambda *a: now.__setitem__("t", now["t"] + 2)  # every request takes 2s
+    path, _ = run_poller(tmp_path, lambda: fake_deco.FakeDeco(on_request=tick), cycles=1)
+    # device_list ended at 1002; the stamp must not age by the 2 client reads
+    # and the wlan read that follow (snapshot ends at 1008).
+    assert json.load(open(path))["time"] == 1002
+
+
+def test_failure_names_the_endpoint(tmp_path, capsys):
+    def boom(path, form, data):
+        if form == "wlan":
+            raise ConnectionError("token-like secret")
+
+    logins = []
+
+    def connect():
+        logins.append(1)
+        return fake_deco.FakeDeco(on_request=boom)
+
+    run_poller(tmp_path, connect, cycles=2)
+    out = capsys.readouterr().out
+    assert "poll failed at wlan (ConnectionError, code None)" in out
+    assert "secret" not in out  # messages may carry tokens; never logged
+    assert len(logins) == 2  # every failed poll still costs a re-login
+
+
+def test_one_summary_line_instead_of_a_line_per_poll(tmp_path, capsys):
+    deco = fake_deco.FakeDeco()
+    run_poller(tmp_path, lambda: deco, cycles=25)  # 25 polls at 15s = 360s
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1  # one summary after ~5 min, nothing per poll
+    assert "21 polls, 0 failures" in lines[0] and "median" in lines[0]
+
+
 def test_iot_channel_comes_from_a_disabled_radio():
     # A real-world mesh: the main 2.4 GHz network is off, the IoT network rides on
     # that radio, and the Deco still reports the radio's channel.

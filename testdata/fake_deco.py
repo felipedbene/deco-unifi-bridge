@@ -39,14 +39,22 @@ class FakeDeco:
     "unblock", "reboot", "write"); anything else still trips the assert.
     """
 
-    def __init__(self, per_node=True, writable=()):
+    def __init__(self, per_node=True, writable=(), on_request=None):
         self.per_node = per_node
         self.writable = set(writable)
         self.blocked = {}  # router MAC -> block entry
         self.rebooted = []
         self.led = True
+        self.calls = []  # (form, device_mac or None) per request, reads and writes
+        self.on_request = on_request  # hook: inject latency or raise a failure
+
+    def count(self, form):
+        return sum(1 for f, _ in self.calls if f == form)
 
     def request(self, path, form, data):
+        self.calls.append((form, (data.get("params") or {}).get("device_mac")))
+        if self.on_request:
+            self.on_request(path, form, data)
         op = data["operation"]
         if op != "read":
             assert op in self.writable, f"operation {op!r}: the poller must never write"
