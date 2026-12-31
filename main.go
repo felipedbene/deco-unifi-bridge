@@ -82,16 +82,58 @@ func main() {
 		log.Printf("bridge to %s, posing as %s; writes enabled: %s", informURL, b.model, strings.Join(names, ", "))
 	}
 
-	t := time.NewTicker(5 * time.Second)
+	// Tick fast so a new snapshot reaches the APs within a second of the
+	// poller writing it; the tracker skips the ticks that saw nothing new.
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var tr tracker
 	for {
-		b.refresh(ctx, readState(stateFile), time.Now())
+		if st, now := readState(stateFile), time.Now(); tr.needRefresh(st, now, b.maxAge) {
+			b.refresh(ctx, st, now)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// pollerStuckAfter is how long the state file may sit unchanged, while still
+// existing, before the bridge warns that the poller looks stuck. Before this
+// warning a dead poller only surfaced as APs eventually going offline.
+const pollerStuckAfter = 2 * time.Minute
+
+// tracker decides whether a freshly read snapshot needs a full bridge refresh:
+// it does when the snapshot advanced since the last read, and also when it is
+// missing or old enough that the bridge must re-evaluate freshness and take
+// the APs offline. Snapshots are told apart by seq; pollers that predate seq
+// write 0, and their snapshots fall back to comparison by time.
+type tracker struct {
+	seq, time int64
+	advanced  time.Time // when the file last carried a new snapshot
+	warned    bool
+}
+
+func (tr *tracker) needRefresh(st *meshState, now time.Time, maxAge time.Duration) bool {
+	if st == nil {
+		return true // missing or unreadable: refresh handles staleness
+	}
+	changed := st.Seq != tr.seq
+	if st.Seq == 0 {
+		changed = st.Time != tr.time
+	}
+	if changed {
+		tr.seq, tr.time, tr.advanced, tr.warned = st.Seq, st.Time, now, false
+		return true
+	}
+	if !tr.warned && !tr.advanced.IsZero() && now.Sub(tr.advanced) > pollerStuckAfter {
+		tr.warned = true
+		log.Printf("poller stuck: state file exists but has not advanced in over %s", pollerStuckAfter)
+	}
+	// Unchanged and still fresh: nothing for the bridge to do. Once the data
+	// outlives maxAge the bridge must run again to mark the APs offline.
+	return now.Sub(time.Unix(st.Time, 0)) >= maxAge
 }
 
 func readState(path string) *meshState {

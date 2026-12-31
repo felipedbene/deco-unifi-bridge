@@ -22,9 +22,11 @@ import (
 )
 
 type meshState struct {
-	Time  int64  `json:"time"`
-	Nodes []node `json:"nodes"`
-	WLANs []wlan `json:"wlans"`
+	Time   int64  `json:"time"`
+	Seq    int64  `json:"seq"`     // monotonic snapshot counter; 0 from older pollers
+	PollMS int64  `json:"poll_ms"` // how long the poller took to gather the snapshot
+	Nodes  []node `json:"nodes"`
+	WLANs  []wlan `json:"wlans"`
 }
 
 type node struct {
