@@ -129,6 +129,11 @@ type ap struct {
 	at     time.Time
 	usage  map[string]*usage // per client MAC
 	warned map[string]bool   // once-per-process warnings, by key
+
+	// Running port totals. Summing client records per inform would dip
+	// whenever a client's record expires: UniFi reads port counters as
+	// monotonic and a dip charts as a counter reset.
+	portTx, portRx int64
 }
 
 // derivedMAC gives each Deco a stable, locally administered identity. The
@@ -197,6 +202,8 @@ func (a *ap) update(n node, wlans []wlan, at time.Time) {
 		} else {
 			u.tx += c.Down * 1000 * elapsed // AP to client
 			u.rx += c.Up * 1000 * elapsed
+			a.portRx += c.Down * 1000 * elapsed // AP -> clients arrived on the port
+			a.portTx += c.Up * 1000 * elapsed   // clients -> LAN leaves on it
 		}
 		u.lastSeen = at
 		next[c.MAC] = u
@@ -354,24 +361,17 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 	}
 	m["vap_table"] = vaps
 
-	// The wired port: its real speed comes from the profile's media (the
-	// library hardcodes 1000 even on a 2.5GbE port), and its counters are
-	// the clients' aggregated totals — every byte a client sends or
-	// receives crosses this port. Estimates (rate x time), like the
-	// per-client totals they sum.
-	var portTx, portRx int64
-	for _, c := range a.node.Clients {
-		if u := a.usage[c.MAC]; u != nil {
-			portRx += u.tx // AP -> clients arrived on the port
-			portTx += u.rx // clients -> LAN leaves on the port
-		}
-	}
+	// The wired port: its speed follows the profile's media (the library
+	// hardcodes 1000 even on a 2.5GbE port), and its counters aggregate
+	// the clients' traffic — every byte a client sends or receives
+	// crosses this port. Estimates (rate x time), like the per-client
+	// totals, but monotonic for the life of the process.
 	if rows, ok := m["port_table"].([]map[string]any); ok {
 		for _, r := range rows {
 			if speed := mediaSpeed(fmt.Sprint(r["media"])); speed > 0 {
 				r["speed"] = speed
 			}
-			r["rx_bytes"], r["tx_bytes"] = portRx, portTx
+			r["rx_bytes"], r["tx_bytes"] = a.portRx, a.portTx
 		}
 	}
 }

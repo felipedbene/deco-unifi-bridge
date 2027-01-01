@@ -84,8 +84,9 @@ with a real BE63/BE23 mesh in AP mode:
   faked: no per-AP CPU/memory, noise, or channel utilization. What it
   reports only as rates is integrated: client and port **byte totals are
   estimates** (current rate × seconds between polls), not real counters.
-  The dual-band BE23s carry no 6 GHz radio or SSID. Channel width and the
-  2.5GbE port speed are real. Remaining known lies: the AP's uptime is the
+  The dual-band BE23s carry no 6 GHz radio or SSID. Channel width comes from
+  the mesh's Wi-Fi settings; the port speed is the emulated profile's 2.5GbE
+  (the Deco reports no link rate). Remaining known lies: the AP's uptime is the
   bridge's (no per-node source exists), and the model/firmware identity is
   the emulated U7 Pro's (see **Firmware** below for why that one is
   load-bearing).

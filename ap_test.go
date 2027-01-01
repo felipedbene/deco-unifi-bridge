@@ -155,19 +155,30 @@ func TestFillPortTableIsReal(t *testing.T) {
 	t0 := time.Unix(1735600000, 0)
 	a.update(n, wl, t0)
 	a.update(n, wl, t0.Add(10*time.Second)) // 10s of accumulation
-	m := map[string]any{"port_table": []map[string]any{
-		{"ifname": "eth0", "media": "2.5GbE", "speed": 1000, "rx_bytes": 0, "tx_bytes": 0},
-	}}
-	a.fill(m, t0.Add(20*time.Second), inform.SessionState{Adopted: true})
-	port := m["port_table"].([]map[string]any)[0]
-	if port["speed"] != 2500 {
-		t.Errorf("speed = %v, want 2500 for 2.5GbE media", port["speed"])
+	port := func() map[string]any {
+		m := map[string]any{"port_table": []map[string]any{
+			{"ifname": "eth0", "media": "2.5GbE", "speed": 1000, "rx_bytes": 0, "tx_bytes": 0},
+		}}
+		a.fill(m, t0.Add(20*time.Second), inform.SessionState{Adopted: true})
+		return m["port_table"].([]map[string]any)[0]
+	}
+	p := port()
+	if p["speed"] != 2500 {
+		t.Errorf("speed = %v, want 2500 for 2.5GbE media", p["speed"])
 	}
 	// Down (AP->client) arrives on the port; up leaves on it. 10s at
 	// (3+7) down and (2+5) up kB/s.
-	if port["rx_bytes"] != int64((3+7)*1000*10) || port["tx_bytes"] != int64((2+5)*1000*10) {
-		t.Errorf("port rx, tx = %v, %v, want %d, %d",
-			port["rx_bytes"], port["tx_bytes"], (3+7)*1000*10, (2+5)*1000*10)
+	wantRx, wantTx := int64((3+7)*1000*10), int64((2+5)*1000*10)
+	if p["rx_bytes"] != wantRx || p["tx_bytes"] != wantTx {
+		t.Errorf("port rx, tx = %v, %v, want %d, %d", p["rx_bytes"], p["tx_bytes"], wantRx, wantTx)
+	}
+	// A client absent from one snapshot must not dent the counters: UniFi
+	// reads them as monotonic and a dip charts as a counter reset.
+	a.update(node{MAC: n.MAC, Name: n.Name, Clients: n.Clients[:1]}, wl, t0.Add(20*time.Second))
+	p = port()
+	if p["rx_bytes"].(int64) < wantRx || p["tx_bytes"].(int64) < wantTx {
+		t.Errorf("counters dipped after a dropout: rx %v tx %v, floor %d %d",
+			p["rx_bytes"], p["tx_bytes"], wantRx, wantTx)
 	}
 }
 
