@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -63,7 +64,8 @@ def test_block_diff_is_applied_and_idempotent(tmp_path):
 def test_reboot_and_locate(tmp_path):
     deco = fake_deco.FakeDeco(writable={"reboot", "write"})
     state = poller.snapshot(deco)
-    (tmp_path / "cmd-reboot-x-1.json").write_text(json.dumps({"deco": "3c:64:cf:00:00:02"}))
+    (tmp_path / "cmd-reboot-x-1.json").write_text(
+        json.dumps({"deco": "3c:64:cf:00:00:02", "time": int(time.time())}))
     (tmp_path / "intent.json").write_text(json.dumps({"locate": {"3c:64:cf:00:00:01": True}}))
     poller.apply_writes(deco, str(tmp_path), state, {"reboot", "locate"})
     assert deco.rebooted == ["3C-64-CF-00-00-02"] and deco.led is False
@@ -78,7 +80,8 @@ def test_disallowed_writes_never_reach_the_deco(tmp_path):
     state = poller.snapshot(deco)
     (tmp_path / "intent.json").write_text(
         json.dumps({"blocked": ["aa:bb:cc:00:00:01"], "locate": {"x": True}}))
-    (tmp_path / "cmd-reboot-x-1.json").write_text(json.dumps({"deco": "3c:64:cf:00:00:02"}))
+    (tmp_path / "cmd-reboot-x-1.json").write_text(
+        json.dumps({"deco": "3c:64:cf:00:00:02", "time": int(time.time())}))
     poller.apply_writes(deco, str(tmp_path), state, set())
     assert not (tmp_path / "cmd-reboot-x-1.json").exists()  # dropped, not retried
 
@@ -93,13 +96,75 @@ class RefusingDeco(fake_deco.FakeDeco):
 def test_failed_write_is_contained_and_reboot_is_sent_once(tmp_path):
     deco = RefusingDeco(writable={"list", "block"})
     state = poller.snapshot(deco)
-    (tmp_path / "cmd-reboot-x-1.json").write_text(json.dumps({"deco": "3c:64:cf:00:00:02"}))
+    (tmp_path / "cmd-reboot-x-1.json").write_text(
+        json.dumps({"deco": "3c:64:cf:00:00:02", "time": int(time.time())}))
     (tmp_path / "intent.json").write_text(
         json.dumps({"blocked": ["aa:bb:cc:00:00:01"], "locate": {"x": True}}))
     ops = {"block", "locate", "reboot"}
     poller.try_writes(deco, str(tmp_path), state, ops)
     assert ops == {"block"} and len(deco.blocked) == 1
     assert not (tmp_path / "cmd-reboot-x-1.json").exists()
+
+
+def reboot_cmd(path, deco="3c:64:cf:00:00:02", **fields):
+    path.write_text(json.dumps({"deco": deco, "time": int(time.time()), **fields}))
+    return path
+
+
+@pytest.mark.parametrize("stamp", ["old", "future", "missing", "zero", "text"])
+def test_stale_reboot_is_dropped_and_removed(tmp_path, capsys, stamp):
+    deco = fake_deco.FakeDeco(writable={"reboot"})
+    state = poller.snapshot(deco)
+    now = int(time.time())
+    fields = {
+        "old": {"time": now - 121},
+        "future": {"time": now + 60},
+        "missing": {},
+        "zero": {"time": 0},
+        "text": {"time": "soon"},
+    }[stamp]
+    path = reboot_cmd(tmp_path / "cmd-reboot-old-1.json", **fields)
+    if stamp == "missing":
+        path.write_text(json.dumps({"deco": "3c:64:cf:00:00:02"}))
+    poller.apply_writes(deco, str(tmp_path), state, {"reboot"})
+    assert not path.exists() and deco.rebooted == []
+    assert "(expired)" in capsys.readouterr().out
+
+
+def test_master_reboot_is_refused_and_removed(tmp_path, capsys):
+    deco = fake_deco.FakeDeco(writable={"reboot"})
+    state = poller.snapshot(deco)
+    path = reboot_cmd(tmp_path / "cmd-reboot-master-1.json", deco="3c:64:cf:00:00:01")
+    poller.apply_writes(deco, str(tmp_path), state, {"reboot"})
+    assert not path.exists() and deco.rebooted == []
+    out = capsys.readouterr().out
+    assert "refused reboot" in out and "'master'" in out
+
+
+def test_missing_reboot_file_does_not_disable_op(tmp_path, monkeypatch):
+    deco = fake_deco.FakeDeco(writable={"reboot"})
+    state = poller.snapshot(deco)
+    reboot_cmd(tmp_path / "cmd-reboot-ok-2.json")
+    monkeypatch.setattr(poller.os, "listdir",
+                        lambda _d: ["cmd-reboot-gone-1.json", "cmd-reboot-ok-2.json"])
+    ops = {"reboot"}
+    poller.try_writes(deco, str(tmp_path), state, ops)
+    assert ops == {"reboot"}
+    assert deco.rebooted == ["3C-64-CF-00-00-02"]
+
+
+def test_malformed_reboot_file_is_dropped_without_disabling_op(tmp_path, capsys):
+    deco = fake_deco.FakeDeco(writable={"reboot"})
+    state = poller.snapshot(deco)
+    bad = tmp_path / "cmd-reboot-bad-1.json"
+    bad.write_text("[]")
+    good = reboot_cmd(tmp_path / "cmd-reboot-ok-2.json")
+    ops = {"reboot"}
+    poller.try_writes(deco, str(tmp_path), state, ops)
+    assert ops == {"reboot"}
+    assert not bad.exists() and not good.exists()
+    assert deco.rebooted == ["3C-64-CF-00-00-02"]
+    assert "(malformed)" in capsys.readouterr().out
 
 
 def test_first_retries_are_quick_then_back_off():

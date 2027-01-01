@@ -33,6 +33,7 @@ type node struct {
 	MAC     string   `json:"mac"`
 	Name    string   `json:"name"`
 	IP      string   `json:"ip"`
+	Role    string   `json:"role"`
 	Online  bool     `json:"online"`
 	Clients []client `json:"clients"`
 }
@@ -444,11 +445,18 @@ func (a *ap) informOnce(ctx context.Context) (status int, next time.Duration, er
 		case inform.EffectFactoryReset:
 			log.Printf("%s: removed from UniFi, back to pending", a.name)
 		case inform.EffectRebooted:
-			if a.w.enabled("reboot") {
-				a.w.queueReboot(a.decoMAC)
-				log.Printf("%s: UniFi asked for a reboot; queued for the Deco", a.name)
-			} else {
+			if !a.w.enabled("reboot") {
 				log.Printf("%s: UniFi asked for a reboot; acknowledged, NOT done (WRITE_OPS=reboot enables it)", a.name)
+			} else {
+				a.mu.Lock()
+				role := a.node.Role
+				a.mu.Unlock()
+				if role == "slave" {
+					a.w.queueReboot(a.decoMAC)
+					log.Printf("%s: UniFi asked for a reboot; queued for the Deco", a.name)
+				} else {
+					log.Printf("%s: UniFi asked for a reboot; REFUSED for role %q (only slave Decos may reboot)", a.name, role)
+				}
 			}
 		case inform.EffectLocate:
 			if a.w.enabled("locate") {
@@ -469,9 +477,9 @@ func (a *ap) informOnce(ctx context.Context) (status int, next time.Duration, er
 		case inform.EffectStateSaveFailed, inform.EffectDecodeError:
 			log.Printf("%s: %s", a.name, e.Text)
 		case inform.EffectUnknownCmd:
-			// Payload included so new commands can be reverse-engineered; a
-			// cmd never carries keys or passwords (those come via setparam).
-			log.Printf("%s: UniFi sent unhandled cmd %q: %.500s", a.name, e.Text, dec.Payload)
+			// The payload can carry credentials (build-ssh-session,
+			// get-support-file); log the command name only.
+			log.Printf("%s: UniFi sent unhandled cmd %.64q", a.name, e.Text)
 		}
 	}
 	var pushed struct {

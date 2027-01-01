@@ -79,8 +79,13 @@ with a real BE63/BE23 mesh in AP mode:
   Decos shows as native `CLIENT_ROAMED` events within ~30 s. The Decos report
   no per-client signal or link rate, so those stay empty — the bridge never
   invents values UniFi would alert on.
-- **Reboot** (`WRITE_OPS=reboot`): UniFi's Restart button reboots the real
-  Deco. Don't restart the main Deco — it carries the poller's login session.
+- **Reboot** (`WRITE_OPS=reboot`): UniFi's Restart button reboots a slave
+  Deco. A reboot targeting the main (master) Deco is refused and logged; only
+  slave Decos are rebooted because the main Deco carries the poller's login
+  session. UniFi still shows the AP as restarted after a refusal, since the
+  inform library resets uptime before the bridge sees the request. Queued
+  reboots expire after `max(2 minutes, 4 x POLL_SECONDS)` at both ends, and a
+  `POLL_SECONDS` near or above that TTL expires most legitimate reboots.
 - **Block** reaches the Deco's block list, but a Deco in AP mode doesn't
   enforce it; let your real gateway do blocking.
 - **Locate** can't work: Decos refuse the LED endpoint for the web login
