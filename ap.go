@@ -327,6 +327,11 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 			band := bandOfName[fmt.Sprint(r["name"])]
 			setChannel(r, band)
 			r["num_sta"] = count[band]
+			// The Deco measures neither noise nor channel utilization;
+			// the library's -95 dBm / 0% were inventions.
+			for _, k := range []string{"noise", "cu_self_tx", "cu_self_rx", "cu_total"} {
+				delete(r, k)
+			}
 			if keepRow(band) {
 				kept = append(kept, r)
 			}

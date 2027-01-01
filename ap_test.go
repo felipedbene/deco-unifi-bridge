@@ -210,6 +210,20 @@ func TestFillBE23HasNo6GHzRadioRows(t *testing.T) {
 	}
 }
 
+func TestFillDropsInventedRadioStats(t *testing.T) {
+	_, m := fillAP(t, node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco"}, nil)
+	for _, r := range m["radio_table_stats"].([]map[string]any) {
+		for _, k := range []string{"noise", "cu_self_tx", "cu_self_rx", "cu_total"} {
+			if v, ok := r[k]; ok {
+				t.Errorf("radio %v still reports invented %s = %v", r["name"], k, v)
+			}
+		}
+		if _, ok := r["num_sta"]; !ok {
+			t.Errorf("radio %v lost num_sta", r["name"])
+		}
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string
