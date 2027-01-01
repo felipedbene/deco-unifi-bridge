@@ -143,6 +143,32 @@ func TestFillOmitsInventedSysStats(t *testing.T) {
 	}
 }
 
+func TestFillPortTableIsReal(t *testing.T) {
+	n := node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco", Clients: []client{
+		{MAC: "11:11:11:11:11:11", Band: "5g", Up: 2, Down: 3},
+		{MAC: "22:22:22:22:22:22", Wired: true, Up: 5, Down: 7},
+	}}
+	wl := []wlan{{Band: "5g", Kind: "host", SSID: "Home", Channel: 44}}
+	a := &ap{name: n.Name, decoMAC: n.MAC, usage: map[string]*usage{}}
+	t0 := time.Unix(1735600000, 0)
+	a.update(n, wl, t0)
+	a.update(n, wl, t0.Add(10*time.Second)) // 10s of accumulation
+	m := map[string]any{"port_table": []map[string]any{
+		{"ifname": "eth0", "media": "2.5GbE", "speed": 1000, "rx_bytes": 0, "tx_bytes": 0},
+	}}
+	a.fill(m, t0.Add(20*time.Second), inform.SessionState{Adopted: true})
+	port := m["port_table"].([]map[string]any)[0]
+	if port["speed"] != 2500 {
+		t.Errorf("speed = %v, want 2500 for 2.5GbE media", port["speed"])
+	}
+	// Down (AP->client) arrives on the port; up leaves on it. 10s at
+	// (3+7) down and (2+5) up kB/s.
+	if port["rx_bytes"] != int64((3+7)*1000*10) || port["tx_bytes"] != int64((2+5)*1000*10) {
+		t.Errorf("port rx, tx = %v, %v, want %d, %d",
+			port["rx_bytes"], port["tx_bytes"], (3+7)*1000*10, (2+5)*1000*10)
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string
