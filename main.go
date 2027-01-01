@@ -50,13 +50,18 @@ func main() {
 	}
 	pollSeconds, _ := strconv.Atoi(env("POLL_SECONDS", "15"))
 	ops := parseWriteOps(os.Getenv("WRITE_OPS"))
+	maxAge := max(2*time.Minute, 4*time.Duration(pollSeconds)*time.Second)
 	b := &bridge{
 		dataDir: dataDir, informURL: informURL, model: env("AP_MODEL", "U7PRO"),
 		only:   strings.ToLower(os.Getenv("ONLY_DECO")),
-		maxAge: max(2*time.Minute, 4*time.Duration(pollSeconds)*time.Second),
+		maxAge: maxAge,
 		aps:    map[string]*ap{},
-		w:      &writes{dir: dataDir, ops: ops, locate: map[string]bool{}},
+		w:      &writes{dir: dataDir, ops: ops, ttl: maxAge, locate: map[string]bool{}},
 	}
+
+	// Sweep stale reboot commands even when WRITE_OPS is empty: the poller
+	// never drains the directory then.
+	b.w.dropStale()
 
 	if cmd := env("POLLER", "python /app/poller.py"); cmd != "none" {
 		go supervise(ctx, strings.Fields(cmd))
@@ -88,6 +93,7 @@ func main() {
 	defer t.Stop()
 	var tr tracker
 	for {
+		b.w.dropStale()
 		if st, now := readState(stateFile), time.Now(); tr.needRefresh(st, now, b.maxAge) {
 			b.refresh(ctx, st, now)
 		}

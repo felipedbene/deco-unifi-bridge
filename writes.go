@@ -18,6 +18,7 @@ import (
 type writes struct {
 	dir string
 	ops map[string]bool
+	ttl time.Duration
 
 	mu      sync.Mutex
 	blocked []string
@@ -73,6 +74,7 @@ func (w *writes) saveIntent() {
 }
 
 func (w *writes) queueReboot(deco string) {
+	w.dropStale()
 	name := fmt.Sprintf("cmd-reboot-%s-%d.json", strings.ReplaceAll(deco, ":", ""), time.Now().UnixNano())
 	err := writeFileAtomic(filepath.Join(w.dir, name), map[string]any{
 		"op": "reboot", "deco": deco, "time": time.Now().Unix(),
@@ -80,6 +82,53 @@ func (w *writes) queueReboot(deco string) {
 	if err != nil {
 		log.Printf("reboot queue: %v", err)
 	}
+}
+
+// dropStale removes queued reboot commands that are expired, malformed, or
+// carry a future timestamp. Age is judged by the JSON time field, not mtime.
+func (w *writes) dropStale() {
+	if w == nil || w.dir == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entries, err := os.ReadDir(w.dir)
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "cmd-reboot-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(w.dir, name)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("reboot sweep: read %s: %v", name, err)
+			}
+			continue
+		}
+		if !w.rebootFresh(raw, now) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				log.Printf("reboot sweep: remove %s: %v", name, err)
+			}
+		}
+	}
+}
+
+func (w *writes) rebootFresh(raw []byte, now int64) bool {
+	var cmd map[string]any
+	if err := json.Unmarshal(raw, &cmd); err != nil {
+		return false
+	}
+	rawTime, ok := cmd["time"].(float64)
+	if !ok || rawTime == 0 {
+		return false
+	}
+	age := float64(now) - rawTime
+	return age >= 0 && age <= w.ttl.Seconds()
 }
 
 func writeFileAtomic(path string, v any) error {

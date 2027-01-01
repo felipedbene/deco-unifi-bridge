@@ -377,6 +377,11 @@ def report(state):
 WRITE_OPS = {"block", "locate", "reboot"}
 
 
+def reboot_ttl():
+    """Seconds a queued reboot stays valid; same formula as the Go bridge."""
+    return max(120, 4 * max(5, int(os.environ.get("POLL_SECONDS", "15"))))
+
+
 def error_code(exc):
     return getattr(exc, "error_code", getattr(exc, "code", None))
 
@@ -417,23 +422,54 @@ def apply_writes(deco, data_dir, state, ops, allowed=None):
     queues allowed ops, so a forbidden one means the allowlist shrank since.
     """
     allowed = ops if allowed is None else allowed
+    ttl = reboot_ttl()
     reboots = [] if "reboot" in allowed - ops else os.listdir(data_dir)
     for name in sorted(f for f in reboots if f.startswith("cmd-reboot-") and f.endswith(".json")):
         full = os.path.join(data_dir, name)
         try:
             with open(full) as f:
-                target = mac(json.load(f).get("deco"))
-        except (OSError, ValueError):
-            target = ""
+                cmd = json.load(f)
+        except FileNotFoundError:
+            continue  # the bridge swept it first
+        except (OSError, ValueError, AttributeError, TypeError):
+            cmd = None
+        target, problem = "", ""
+        if not isinstance(cmd, dict):
+            problem = "malformed"
+        else:
+            raw_target = cmd.get("deco")
+            target = mac(raw_target) if isinstance(raw_target, str) else ""
+            raw_time = cmd.get("time")
+            # Missing, zero, non-numeric, or future time counts as expired.
+            if isinstance(raw_time, bool) or not isinstance(raw_time, (int, float)) or raw_time == 0:
+                problem = "expired"
+            else:
+                age = time.time() - raw_time
+                if age < 0 or age > ttl:
+                    problem = "expired"
         # Removed before sending: rebooting the main Deco cuts the connection,
         # and a command still queued after that error would reboot it again.
-        os.remove(full)
-        if "reboot" in ops and target:
-            deco.request("admin/device", "system",
-                         {"operation": "reboot", "params": {"mac_list": [{"mac": router_mac(target)}]}})
-            print(f"write: rebooted {target}", flush=True)
-        else:
+        try:
+            os.remove(full)
+        except FileNotFoundError:
+            continue  # the bridge swept it first
+        if problem:
+            print(f"write: dropped {name} ({problem})", flush=True)
+            continue
+        if "reboot" not in ops:
             print(f"write: dropped {name} (not in WRITE_OPS)", flush=True)
+            continue
+        node = next((n for n in state.get("nodes", []) if mac(n.get("mac")) == target), None)
+        if not target or node is None:
+            print(f"write: dropped {name} (unknown target {target or '?'})", flush=True)
+            continue
+        role = node.get("role")
+        if role != "slave":
+            print(f"write: refused reboot of {target} (role {role!r}, only slave Decos may reboot)", flush=True)
+            continue
+        deco.request("admin/device", "system",
+                     {"operation": "reboot", "params": {"mac_list": [{"mac": router_mac(target)}]}})
+        print(f"write: rebooted {target}", flush=True)
 
     try:
         with open(os.path.join(data_dir, "intent.json")) as f:

@@ -217,7 +217,7 @@ func (g *gateway) handleCmd(ctx context.Context, cmd string, payload []byte) {
 	switch cmd {
 	case "ping-test-start":
 		if c.Destination == "" {
-			log.Printf("%s: ping-test-start without destination: %.400s", g.name, payload)
+			log.Printf("%s: UniFi sent %.64q without destination", g.name, cmd)
 			return
 		}
 		log.Printf("%s: pinging %s (%d pings, every %gs)", g.name, c.Destination, c.Count, c.Interval)
@@ -245,7 +245,7 @@ func (g *gateway) handleCmd(ctx context.Context, cmd string, payload []byte) {
 		}
 		g.mu.Unlock()
 	default:
-		log.Printf("%s: UniFi sent unhandled cmd %q: %.500s", g.name, cmd, payload)
+		log.Printf("%s: UniFi sent unhandled cmd %.64q", g.name, cmd)
 	}
 }
 
