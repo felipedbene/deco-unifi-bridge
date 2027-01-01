@@ -224,6 +224,53 @@ func TestFillDropsInventedRadioStats(t *testing.T) {
 	}
 }
 
+func TestWlanOf(t *testing.T) {
+	a := &ap{wlans: []wlan{
+		{Band: "2g", Kind: "iot", SSID: "IoT"},      // 0: only 2g SSID
+		{Band: "5g", Kind: "host", SSID: "Home"},    // 1
+		{Band: "5g", Kind: "iot", SSID: "IoT"},      // 2
+		{Band: "6g", Kind: "host", SSID: "Home"},    // 3: only 6g SSID
+	}}
+	for _, tt := range []struct {
+		name string
+		c    client
+		want int
+	}{
+		{"host kind", client{Band: "5g", Network: "main"}, 1},
+		{"iot kind", client{Band: "5g", Network: "iot"}, 2},
+		{"no host on band falls back to first", client{Band: "2g", Network: "main"}, 0},
+		{"guest without a guest SSID falls back to the band's first", client{Band: "5g", Network: "guest"}, 1},
+		{"mlo on a one-SSID band", client{Band: "6g", Network: "mlo"}, 3},
+		{"mlo ambiguous stays unplaced", client{Band: "5g", Network: "mlo"}, -1},
+		{"no wlans for the band", client{Band: "7g", Network: "main"}, -1},
+	} {
+		if got := a.wlanOf(tt.c); got != tt.want {
+			t.Errorf("%s: wlanOf(%+v) = %d, want %d", tt.name, tt.c, got, tt.want)
+		}
+	}
+}
+
+func TestFillLeavesAmbiguousMLOClientUnplaced(t *testing.T) {
+	n := node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco", Clients: []client{
+		{MAC: "11:11:11:11:11:11", Band: "5g", Network: "mlo"},
+		{MAC: "22:22:22:22:22:22", Band: "6g", Network: "mlo"},
+	}}
+	_, m := fillAP(t, n, []wlan{
+		{Band: "5g", Kind: "host", SSID: "Home", Channel: 44},
+		{Band: "5g", Kind: "iot", SSID: "IoT", Channel: 44},
+		{Band: "6g", Kind: "host", SSID: "Home", Channel: 37},
+	})
+	var placed []string
+	for _, v := range m["vap_table"].([]map[string]any) {
+		for _, s := range v["sta_table"].([]map[string]any) {
+			placed = append(placed, s["mac"].(string))
+		}
+	}
+	if !reflect.DeepEqual(placed, []string{"22:22:22:22:22:22"}) {
+		t.Errorf("placed = %v, want only the 6g MLO client (5g is ambiguous)", placed)
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string

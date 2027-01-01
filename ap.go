@@ -128,6 +128,7 @@ type ap struct {
 	wlans  []wlan
 	at     time.Time
 	usage  map[string]*usage // per client MAC
+	warned map[string]bool   // once-per-process warnings, by key
 }
 
 // derivedMAC gives each Deco a stable, locally administered identity. The
@@ -283,6 +284,12 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		m["radio_table"] = kept
 	}
 
+	for _, c := range a.node.Clients {
+		if !c.Wired && c.Network == "mlo" && a.wlanOf(c) < 0 {
+			a.warnOnce("mlo/"+c.MAC, "%s: MLO client %s: several %s SSIDs, cannot tell which; left unplaced",
+				a.name, c.MAC, c.Band)
+		}
+	}
 	vaps, count := []map[string]any{}, map[string]int{}
 	for i, w := range a.wlans {
 		if radioName[w.Band] == "" {
@@ -294,7 +301,7 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		stas := []map[string]any{}
 		var tx, rx int64
 		for _, c := range a.node.Clients {
-			if c.Wired || c.Band != w.Band || !a.onWLAN(c, i) {
+			if c.Wired || c.Band != w.Band || a.wlanOf(c) != i {
 				continue
 			}
 			u := a.usage[c.MAC]
@@ -400,9 +407,25 @@ func htWidth(w string) string {
 	return digits
 }
 
-// onWLAN reports whether client c belongs to WLAN i, among WLANs of its band:
-// its own network kind if that has an SSID there, else the band's first SSID.
-func (a *ap) onWLAN(c client, i int) bool {
+// wlanOf is the index of the WLAN client c is on, -1 for unknowable: the
+// client's network kind if that has an SSID on its band, else the band's
+// first SSID. An MLO client reports interface "mlo" instead of its network,
+// so it is placed only when its band has a single SSID; guessing among
+// several put MLO clients on the wrong SSID (issue #8).
+func (a *ap) wlanOf(c client) int {
+	if c.Network == "mlo" {
+		only := -1
+		for j, w := range a.wlans {
+			if w.Band != c.Band {
+				continue
+			}
+			if only >= 0 {
+				return -1
+			}
+			only = j
+		}
+		return only
+	}
 	want := kindOfNet[c.Network]
 	if want == "" {
 		want = "host"
@@ -413,13 +436,25 @@ func (a *ap) onWLAN(c client, i int) bool {
 			continue
 		}
 		if w.Kind == want {
-			return j == i
+			return j
 		}
 		if first < 0 {
 			first = j
 		}
 	}
-	return first == i
+	return first
+}
+
+// warnOnce logs once per key for the life of the process; the caller holds
+// a.mu. Inform-driven warnings would otherwise repeat every interval.
+func (a *ap) warnOnce(key, format string, args ...any) {
+	if a.warned == nil {
+		a.warned = map[string]bool{}
+	}
+	if !a.warned[key] {
+		a.warned[key] = true
+		log.Printf(format, args...)
+	}
 }
 
 // wlanIDs maps SSID to UniFi's WLAN id, from the config the controller pushed.
