@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -268,6 +270,39 @@ func TestFillLeavesAmbiguousMLOClientUnplaced(t *testing.T) {
 	}
 	if !reflect.DeepEqual(placed, []string{"22:22:22:22:22:22"}) {
 		t.Errorf("placed = %v, want only the 6g MLO client (5g is ambiguous)", placed)
+	}
+}
+
+func TestFillWarnsOnceOnUnmatchedSSID(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	a := &ap{name: "Deco", decoMAC: "aa:bb:cc:dd:ee:ff", usage: map[string]*usage{}}
+	a.update(node{MAC: "aa:bb:cc:dd:ee:ff"}, []wlan{
+		{Band: "5g", Kind: "host", SSID: "Home", Channel: 44},
+		{Band: "5g", Kind: "iot", SSID: "Orphan", Channel: 44},
+	}, time.Unix(1735600000, 0))
+	cfg := "wireless.1.ssid=Home\nwireless.1.id=abc123"
+	m := func() map[string]any {
+		return map[string]any{"radio_table": []map[string]any{{"name": "wifi-na", "radio": "na", "channel": 36}}}
+	}
+
+	// Before any pushed config: no warning, everything is unmatched anyway.
+	a.fill(m(), time.Now(), inform.SessionState{Adopted: true})
+	if buf.Len() > 0 {
+		t.Errorf("warned before the controller pushed config: %q", buf.String())
+	}
+	// With config: warn about Orphan, once across two informs.
+	a.fill(m(), time.Now(), inform.SessionState{Adopted: true, SystemCfg: cfg})
+	a.fill(m(), time.Now(), inform.SessionState{Adopted: true, SystemCfg: cfg})
+	out := buf.String()
+	if !strings.Contains(out, `"Orphan"`) || strings.Contains(out, `"Home"`) {
+		t.Errorf("warning = %q, want Orphan only", out)
+	}
+	if strings.Count(out, "Orphan") != 1 {
+		t.Errorf("warned %d times, want once: %q", strings.Count(out, "Orphan"), out)
 	}
 }
 

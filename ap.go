@@ -317,6 +317,13 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		id := ids[w.SSID]
 		if id == "" {
 			id = "user"
+			// Only once the controller has pushed some WLAN config: before
+			// that every SSID is still unmatched and the warning is noise.
+			if len(ids) > 0 {
+				a.warnOnce("ssid/"+w.SSID,
+					"%s: Deco SSID %q has no UniFi WiFi network of that exact name; its clients may be dropped",
+					a.name, w.SSID)
+			}
 		}
 		vaps = append(vaps, map[string]any{
 			"name": fmt.Sprintf("wlan%d", i), "essid": w.SSID, "id": id,
