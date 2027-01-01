@@ -242,9 +242,13 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 	ids := wlanIDs(st.SystemCfg)
 	radioName := map[string]string{}
 	channel := map[string]int{}
+	width := map[string]string{}
 	for _, w := range a.wlans {
 		if channel[w.Band] == 0 {
 			channel[w.Band] = w.Channel
+		}
+		if width[w.Band] == "" {
+			width[w.Band] = htWidth(w.Width)
 		}
 	}
 	setChannel := func(row map[string]any, band string) {
@@ -259,6 +263,9 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 			radioName[band] = fmt.Sprint(r["name"])
 			bandOfName[radioName[band]] = band
 			setChannel(r, band)
+			if width[band] != "" {
+				r["ht"] = width[band]
+			}
 		}
 	}
 
@@ -305,6 +312,17 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		}
 	}
 	m["vap_table"] = vaps
+}
+
+// htWidth turns the Deco's channel width ("HT160") into UniFi's ht ("160").
+// Anything that isn't HT followed by digits gives "", which keeps the
+// profile's default: a made-up width is the firmware-version trap again.
+func htWidth(w string) string {
+	digits := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(w)), "HT")
+	if digits == "" || strings.TrimLeft(digits, "0123456789") != "" {
+		return ""
+	}
+	return digits
 }
 
 // onWLAN reports whether client c belongs to WLAN i, among WLANs of its band:

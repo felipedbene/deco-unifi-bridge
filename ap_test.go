@@ -71,6 +71,71 @@ func TestUpdateUsageGrace(t *testing.T) {
 	}
 }
 
+// fillAP builds an ap around one node and calls fill the way the inform
+// library would, over the library's default uap tables.
+func fillAP(t *testing.T, n node, wlans []wlan) (*ap, map[string]any) {
+	t.Helper()
+	a := &ap{name: n.Name, decoMAC: n.MAC, usage: map[string]*usage{}}
+	a.update(n, wlans, time.Unix(1735600000, 0))
+	m := map[string]any{
+		"radio_table": []map[string]any{
+			{"name": "wifi-ng", "radio": "ng", "channel": 1, "ht": "20"},
+			{"name": "wifi-na", "radio": "na", "channel": 36, "ht": "40"},
+			{"name": "wifi-6e", "radio": "6e", "channel": 5, "ht": "80"},
+		},
+		"radio_table_stats": []map[string]any{
+			{"name": "wifi-ng", "channel": 1, "cu_self_tx": 0, "cu_self_rx": 0, "cu_total": 0, "num_sta": 0, "noise": -95},
+			{"name": "wifi-na", "channel": 36, "cu_self_tx": 0, "cu_self_rx": 0, "cu_total": 0, "num_sta": 0, "noise": -95},
+			{"name": "wifi-6e", "channel": 5, "cu_self_tx": 0, "cu_self_rx": 0, "cu_total": 0, "num_sta": 0, "noise": -95},
+		},
+		"port_table": []map[string]any{
+			{"ifname": "eth0", "media": "2.5GbE", "up": true, "speed": 1000, "rx_bytes": 0, "tx_bytes": 0},
+		},
+		"sys_stats": map[string]any{"cpu": 1.5, "mem_total": 134217728},
+	}
+	a.fill(m, time.Unix(1735600060, 0), inform.SessionState{Adopted: true})
+	return a, m
+}
+
+func radioRow(t *testing.T, m map[string]any, table, name string) map[string]any {
+	t.Helper()
+	rows, ok := m[table].([]map[string]any)
+	if !ok {
+		t.Fatalf("%s is %T, want []map[string]any", table, m[table])
+	}
+	for _, r := range rows {
+		if r["name"] == name {
+			return r
+		}
+	}
+	return nil
+}
+
+func TestHTWidth(t *testing.T) {
+	for in, want := range map[string]string{
+		"HT160": "160", "HT20": "20", "ht80": "80", " HT320 ": "320",
+		"": "", "auto": "", "HT": "", "HTabc": "", "160MHz": "",
+	} {
+		if got := htWidth(in); got != want {
+			t.Errorf("htWidth(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFillReportsRealChannelWidth(t *testing.T) {
+	_, m := fillAP(t, node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco"}, []wlan{
+		{Band: "5g", Kind: "host", SSID: "Home", Channel: 44, Width: "HT160"},
+		{Band: "2g", Kind: "iot", SSID: "IoT", Channel: 6, Width: ""},
+	})
+	if got := radioRow(t, m, "radio_table", "wifi-na")["ht"]; got != "160" {
+		t.Errorf("5g ht = %v, want 160 from the mesh", got)
+	}
+	// No width reported for 2.4 GHz: the profile default must survive.
+	if got := radioRow(t, m, "radio_table", "wifi-ng")["ht"]; got != "20" {
+		t.Errorf("2g ht = %v, want the profile's 20", got)
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string
