@@ -136,6 +136,13 @@ func TestFillReportsRealChannelWidth(t *testing.T) {
 	}
 }
 
+func TestFillOmitsInventedSysStats(t *testing.T) {
+	_, m := fillAP(t, node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco"}, nil)
+	if _, ok := m["sys_stats"]; ok {
+		t.Errorf("sys_stats still present: %v", m["sys_stats"])
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string

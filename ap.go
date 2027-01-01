@@ -239,6 +239,9 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 	if !st.Adopted {
 		return
 	}
+	// The library invents CPU 1.5% / 128MB here. No real per-node source
+	// exists (the master's real numbers are issue #10); absent beats made up.
+	delete(m, "sys_stats")
 	ids := wlanIDs(st.SystemCfg)
 	radioName := map[string]string{}
 	channel := map[string]int{}
