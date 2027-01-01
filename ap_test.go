@@ -169,6 +169,28 @@ func TestFillPortTableIsReal(t *testing.T) {
 	}
 }
 
+func TestFillBE23BroadcastsNo6GHz(t *testing.T) {
+	wlans := []wlan{
+		{Band: "5g", Kind: "host", SSID: "Home", Channel: 44},
+		{Band: "6g", Kind: "host", SSID: "Home", Channel: 37},
+	}
+	_, m := fillAP(t, node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco", Model: "BE23"}, wlans)
+	for _, v := range m["vap_table"].([]map[string]any) {
+		if v["radio"] == "6e" {
+			t.Errorf("BE23 broadcasts a 6 GHz vap: %v", v)
+		}
+	}
+	// A BE63 (tri-band) keeps its 6 GHz vap.
+	_, m = fillAP(t, node{MAC: "aa:bb:cc:dd:ee:f0", Name: "Deco", Model: "BE63"}, wlans)
+	found := false
+	for _, v := range m["vap_table"].([]map[string]any) {
+		found = found || v["radio"] == "6e"
+	}
+	if !found {
+		t.Error("BE63 lost its 6 GHz vap")
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string

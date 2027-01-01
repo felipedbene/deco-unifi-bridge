@@ -33,6 +33,7 @@ type node struct {
 	MAC     string   `json:"mac"`
 	Name    string   `json:"name"`
 	IP      string   `json:"ip"`
+	Model   string   `json:"model"`
 	Online  bool     `json:"online"`
 	Clients []client `json:"clients"`
 }
@@ -272,10 +273,14 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		}
 	}
 
+	served := servedBands(a.node.Model)
 	vaps, count := []map[string]any{}, map[string]int{}
 	for i, w := range a.wlans {
 		if radioName[w.Band] == "" {
 			continue // the emulated model has no such radio
+		}
+		if !served[w.Band] {
+			continue // the Deco's hardware has no such radio (BE23: no 6 GHz)
 		}
 		stas := []map[string]any{}
 		var tx, rx int64
@@ -351,6 +356,18 @@ func mediaSpeed(media string) int {
 	default:
 		return 0
 	}
+}
+
+// servedBands is which bands the Deco model's hardware has. The emulated U7
+// Pro is tri-band, but a BE23 is dual-band: reporting a 6 GHz radio and SSID
+// for it was invented. Unknown models keep all bands, matching the mesh-wide
+// SSID list the poller reports.
+func servedBands(model string) map[string]bool {
+	bands := map[string]bool{"2g": true, "5g": true, "6g": true}
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(model)), "BE23") {
+		delete(bands, "6g")
+	}
+	return bands
 }
 
 // htWidth turns the Deco's channel width ("HT160") into UniFi's ht ("160").
