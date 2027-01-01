@@ -77,8 +77,18 @@ with a real BE63/BE23 mesh in AP mode:
 
 - **Clients** land on the right AP with SSID, band and channel; roaming between
   Decos shows as native `CLIENT_ROAMED` events within ~30 s. The Decos report
-  no per-client signal or link rate, so those stay empty — the bridge never
-  invents values UniFi would alert on.
+  no per-client signal or link rate, so those stay empty rather than invented.
+  A Wi-Fi 7 MLO client hides which network it joined; it is placed only when
+  its band has a single SSID, and left off the AP otherwise (logged once).
+- **Honesty has limits.** What the Deco doesn't measure is omitted, not
+  faked: no per-AP CPU/memory, noise, or channel utilization. What it
+  reports only as rates is integrated: client and port **byte totals are
+  estimates** (current rate × seconds between polls), not real counters.
+  The dual-band BE23s carry no 6 GHz radio or SSID. Channel width and the
+  2.5GbE port speed are real. Remaining known lies: the AP's uptime is the
+  bridge's (no per-node source exists), and the model/firmware identity is
+  the emulated U7 Pro's (see **Firmware** below for why that one is
+  load-bearing).
 - **Reboot** (`WRITE_OPS=reboot`): UniFi's Restart button reboots the real
   Deco. Don't restart the main Deco — it carries the poller's login session.
 - **Block** reaches the Deco's block list, but a Deco in AP mode doesn't
