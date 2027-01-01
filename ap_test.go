@@ -191,6 +191,25 @@ func TestFillBE23BroadcastsNo6GHz(t *testing.T) {
 	}
 }
 
+func TestFillBE23HasNo6GHzRadioRows(t *testing.T) {
+	_, m := fillAP(t, node{MAC: "aa:bb:cc:dd:ee:ff", Name: "Deco", Model: "BE23"}, nil)
+	for _, table := range []string{"radio_table", "radio_table_stats"} {
+		if row := radioRow(t, m, table, "wifi-6e"); row != nil {
+			t.Errorf("BE23 %s still has a 6 GHz row: %v", table, row)
+		}
+		if rows := m[table].([]map[string]any); len(rows) != 2 {
+			t.Errorf("BE23 %s has %d rows, want 2 (ng, na)", table, len(rows))
+		}
+	}
+	// The tri-band BE63 keeps all three.
+	_, m = fillAP(t, node{MAC: "aa:bb:cc:dd:ee:f0", Name: "Deco", Model: "BE63"}, nil)
+	for _, table := range []string{"radio_table", "radio_table_stats"} {
+		if row := radioRow(t, m, table, "wifi-6e"); row == nil {
+			t.Errorf("BE63 lost its 6 GHz row in %s", table)
+		}
+	}
+}
+
 func TestDerivedMAC(t *testing.T) {
 	for _, tt := range []struct {
 		decoMAC, salt, want string

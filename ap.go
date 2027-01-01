@@ -260,8 +260,14 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 			row["channel"] = channel[band]
 		}
 	}
+	served := servedBands(a.node.Model)
+	// A radio the Deco's hardware lacks is dropped from the tables, not
+	// reported idle: a BE23 has no 6 GHz radio to describe. Rows with an
+	// unrecognized band stay, erring toward the profile.
+	keepRow := func(band string) bool { return band == "" || served[band] }
 	bandOfName := map[string]string{}
 	if rows, ok := m["radio_table"].([]map[string]any); ok {
+		kept := make([]map[string]any, 0, len(rows))
 		for _, r := range rows {
 			band := bandOfRadio[fmt.Sprint(r["radio"])]
 			radioName[band] = fmt.Sprint(r["name"])
@@ -270,10 +276,13 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 			if width[band] != "" {
 				r["ht"] = width[band]
 			}
+			if keepRow(band) {
+				kept = append(kept, r)
+			}
 		}
+		m["radio_table"] = kept
 	}
 
-	served := servedBands(a.node.Model)
 	vaps, count := []map[string]any{}, map[string]int{}
 	for i, w := range a.wlans {
 		if radioName[w.Band] == "" {
@@ -313,11 +322,16 @@ func (a *ap) fill(m map[string]any, now time.Time, st inform.SessionState) {
 		count[w.Band] += len(stas)
 	}
 	if rows, ok := m["radio_table_stats"].([]map[string]any); ok {
+		kept := make([]map[string]any, 0, len(rows))
 		for _, r := range rows {
 			band := bandOfName[fmt.Sprint(r["name"])]
 			setChannel(r, band)
 			r["num_sta"] = count[band]
+			if keepRow(band) {
+				kept = append(kept, r)
+			}
 		}
+		m["radio_table_stats"] = kept
 	}
 	m["vap_table"] = vaps
 
